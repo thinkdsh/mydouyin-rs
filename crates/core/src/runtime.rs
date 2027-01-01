@@ -17,10 +17,17 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mydouyin_api::auth::SelfProfile;
 use mydouyin_api::client::DouyinClient;
+use mydouyin_api::comment::{
+    comments_query, parse_comments, parse_emojis, parse_replies, replies_query, COMMENTS_PATH,
+    EMOJI_PATH, REPLIES_PATH,
+};
+pub use mydouyin_api::comment::{Comment, CommentPic, Emoji, PublishMention};
 use mydouyin_api::feed::{parse_feed, FeedItem, FEED_PATH};
 use mydouyin_api::http::{ApiError, DEFAULT_PROFILE};
 use mydouyin_api::web::{WebPage, WebPageError, WriteReply, WriteRequest};
-use mydouyin_api::write_ops::{collect_request, follow_request, like_request};
+use mydouyin_api::write_ops::{
+    collect_request, comment_digg_request, follow_request, like_request,
+};
 use mydouyin_media::mf::VideoFrame;
 use mydouyin_media::player::{Player, PlayerCommand, PlayerEvent, PlayerMeta, PlayerOptions};
 use mydouyin_media::proxy::MediaProxy;
@@ -29,8 +36,13 @@ use mydouyin_web::write_page::WritePageHost;
 use mydouyin_web::WebError;
 
 use crate::accounts::{Account, AccountStore, Accounts};
+use crate::comments::{
+    comment_read_error, CommentState, ReplyState, MSG_COMMENT_LOGIN_REQUIRED,
+    MSG_COMMENT_NEED_LOGIN,
+};
 use crate::cookies::{self, Cookie};
 use crate::history::{resume_position_ms, HistoryEntry, HistoryStore};
+use crate::images::{download_image, is_image_url, ImageCache};
 use crate::settings::Settings;
 use crate::verify::{
     apply_cookie_snapshot, cookies_from_pairs, execute_read,
@@ -161,10 +173,29 @@ pub enum UiCommand {
     ToggleCollect,
     /// 关注 / 取消关注。
     ToggleFollow,
-    /// 打开评论抽屉（Task 5 仅记录请求标志；Task 6 接入实际评论加载/面板）。
+    /// 打开评论抽屉（重置评论状态并后台加载第一页与表情）。
     OpenComments,
     /// 关闭评论抽屉。
     CloseComments,
+    /// 加载下一页评论。
+    LoadMoreComments,
+    /// 加载某条评论的楼中楼回复第一页。
+    LoadReplies {
+        comment_id: String,
+    },
+    /// 加载某条评论的更多回复。
+    LoadMoreReplies {
+        comment_id: String,
+    },
+    /// 评论点赞/取消点赞（乐观更新后经写闸门提交）。
+    ToggleCommentLike {
+        comment_id: String,
+        reply: bool,
+    },
+    /// 请求下载公共图片（头像/评论图/表情），不携带 Cookie。
+    FetchImage {
+        url: String,
+    },
     Shutdown,
 }
 
@@ -228,6 +259,37 @@ pub enum CoreEvent {
     },
     /// 当前视频互动状态（乐观更新或回滚后均发出，供 UI 刷新按钮与计数）。
     Interaction(InteractionSnapshot),
+    /// 评论列表页结果/状态快照（`items` 为累计后的完整当前列表；`reset` 表示首屏重置）。
+    Comments {
+        video_id: String,
+        reset: bool,
+        items: Vec<Comment>,
+        has_more: bool,
+        loading: bool,
+        error: Option<String>,
+    },
+    /// 某条评论的楼中楼回复列表/错误。
+    Replies {
+        comment_id: String,
+        items: Vec<Comment>,
+        has_more: bool,
+        error: Option<String>,
+    },
+    /// 表情列表（全局缓存）。
+    Emojis {
+        items: Vec<Emoji>,
+    },
+    /// 评论点赞字段更新（乐观更新/成功/回滚均发出）。
+    CommentLikeUpdated {
+        comment_id: String,
+        liked: bool,
+        likes: i64,
+    },
+    /// 公共图片下载结果（`bytes` 为空表示失败/非法 URL，供 UI 显示占位）。
+    Image {
+        url: String,
+        bytes: Vec<u8>,
+    },
     Error(String),
 }
 
@@ -509,6 +571,15 @@ fn is_auth_expired_api_error(e: &ApiError) -> bool {
         e,
         ApiError::Verify { .. } | ApiError::Empty { .. } | ApiError::StatusCode { code: 8, .. }
     )
+}
+
+/// 读取任务的通用未登录提示映射为评论区专用提示；其它错误原样保留。
+fn normalize_comment_read_error(message: String) -> String {
+    if message == MSG_WRITE_NEED_LOGIN {
+        MSG_COMMENT_LOGIN_REQUIRED.to_string()
+    } else {
+        message
+    }
 }
 
 /// 写任务结果是否仍适用于当前账号状态：会话与账号代次一致。
@@ -940,6 +1011,8 @@ enum InternalEvent {
         result: Result<Vec<u8>, String>,
         verified: bool,
     },
+    /// 后台公共图片下载完成（bytes 为空表示失败）。
+    ImageDone { url: String, bytes: Vec<u8> },
 }
 
 /// 进行中的可见验证上下文（同一时间最多一个；写验证或读取验证）。
@@ -1531,9 +1604,14 @@ struct CoreState {
     interaction_meta: Option<InteractionMeta>,
     /// 当前视频互动状态快照（当前会话权威值；乐观更新/回滚均广播 `Interaction`）。
     interaction: Option<InteractionSnapshot>,
-    /// 评论抽屉开关请求标志（Task 5 仅记录；Task 6 接入实际评论加载/面板）。
-    #[allow(dead_code)]
+    /// 评论抽屉开关状态。
     comments_open: bool,
+    /// 当前视频评论区状态（评论/回复/表情/评论赞 pending）。
+    comments: CommentState,
+    /// 公共图片内存缓存（头像/评论图/表情）。
+    image_cache: ImageCache,
+    /// 正在后台下载的图片 URL 集合（避免重复请求）。
+    image_inflight: HashSet<String>,
 }
 
 impl CoreState {
@@ -1612,6 +1690,9 @@ impl CoreState {
             interaction_meta: None,
             interaction: None,
             comments_open: false,
+            comments: CommentState::default(),
+            image_cache: ImageCache::new(),
+            image_inflight: HashSet::new(),
         }
     }
 
@@ -1672,6 +1753,14 @@ impl CoreState {
         });
         self.interaction = Some(interaction_for_item(self.interaction.as_ref(), item));
         self.emit_interaction();
+        // 评论状态随视频切换重置；面板打开时自动加载新视频的评论第一页。
+        if self.comments.video_id != item.id {
+            if self.comments_open {
+                self.open_comments_for(&item.id.clone());
+            } else {
+                self.reset_comments_for_video(&item.id);
+            }
+        }
     }
 
     /// 当前是否存在有效登录账号。
@@ -1947,7 +2036,11 @@ impl CoreState {
             (purpose.clone(), result.clone()),
             READ_RESULTS_LIMIT,
         );
-        let _ = self.evt_tx.send(CoreEvent::ReadData { purpose, result });
+        let _ = self.evt_tx.send(CoreEvent::ReadData {
+            purpose: purpose.clone(),
+            result: result.clone(),
+        });
+        self.handle_comment_read(purpose, result);
     }
 
     /// 后台页面读取任务（Task 6 评论/回复/表情/弹幕读取入口）。
@@ -2295,6 +2388,7 @@ impl CoreState {
                     result,
                     verified,
                 }) => self.handle_read_done(&session, generation, purpose, result, verified),
+                Ok(InternalEvent::ImageDone { url, bytes }) => self.handle_image_done(url, bytes),
                 Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
             }
         }
@@ -2665,13 +2759,39 @@ impl CoreState {
         self.push_read_result(purpose, result);
     }
 
-    /// 写成功后的统一收尾（按 `ctx` 应用乐观状态/权威值并广播 `Interaction`）。
+    /// 写成功后的统一收尾（按 `ctx` 应用乐观状态/权威值并广播 `Interaction`/评论赞事件）。
     fn apply_write_success(&mut self, ctx: &WriteContext, reply: &WriteReply) {
+        if let WriteContext::CommentLike {
+            video_id,
+            comment_id,
+            reply: is_reply,
+            desired,
+            before_liked,
+            before_likes,
+        } = ctx
+        {
+            if self.comments.video_id == *video_id {
+                if let Some((liked, likes)) = self.comments.complete_comment_like_success(
+                    comment_id,
+                    *is_reply,
+                    *desired,
+                    *before_liked,
+                    *before_likes,
+                ) {
+                    let _ = self.evt_tx.send(CoreEvent::CommentLikeUpdated {
+                        comment_id: comment_id.clone(),
+                        liked,
+                        likes,
+                    });
+                }
+            }
+            return;
+        }
         let aweme_id = match ctx {
             WriteContext::Like { aweme_id, .. }
             | WriteContext::Collect { aweme_id, .. }
             | WriteContext::Follow { aweme_id, .. } => aweme_id.clone(),
-            // 其它写操作（评论/评论点赞/弹幕）由 Task 7/8 在此扩展。
+            // 其它写操作（评论发布/弹幕）由 Task 7/8 在此扩展。
             _ => return,
         };
         let Some(mut current) = self.interaction.clone() else {
@@ -2694,8 +2814,34 @@ impl CoreState {
         }
     }
 
-    /// 写失败/验证未完成/Unconfirmed/账号切换时的互动状态回滚（字段级）。
+    /// 写失败/验证未完成/Unconfirmed/账号切换时的互动与评论赞状态回滚（字段级）。
     fn rollback_write_context(&mut self, ctx: &WriteContext) {
+        if let WriteContext::CommentLike {
+            video_id,
+            comment_id,
+            reply,
+            desired,
+            before_liked,
+            before_likes,
+        } = ctx
+        {
+            if self.comments.video_id == *video_id {
+                if let Some((liked, likes)) = self.comments.rollback_comment_like(
+                    comment_id,
+                    *reply,
+                    *desired,
+                    *before_liked,
+                    *before_likes,
+                ) {
+                    let _ = self.evt_tx.send(CoreEvent::CommentLikeUpdated {
+                        comment_id: comment_id.clone(),
+                        liked,
+                        likes,
+                    });
+                }
+            }
+            return;
+        }
         let Some(mut current) = self.interaction.clone() else {
             return;
         };
@@ -2703,6 +2849,342 @@ impl CoreState {
             self.interaction = Some(current);
             self.emit_interaction();
         }
+    }
+
+    // --- 评论区 / 公共图片 ---------------------------------------------------
+
+    /// 切换视频时重置评论状态（保留全局表情缓存）。
+    fn reset_comments_for_video(&mut self, video_id: &str) {
+        let emojis = std::mem::take(&mut self.comments.emojis);
+        let emojis_loaded = self.comments.emojis_loaded;
+        self.comments = CommentState {
+            video_id: video_id.to_string(),
+            emojis,
+            emojis_loaded,
+            ..CommentState::default()
+        };
+    }
+
+    /// 当前视频 ID（优先互动快照，其次当前播放条目）。
+    fn current_video_id(&self) -> Option<String> {
+        if let Some(snapshot) = self.interaction.as_ref() {
+            if !snapshot.aweme_id.trim().is_empty() {
+                return Some(snapshot.aweme_id.clone());
+            }
+        }
+        self.current
+            .as_ref()
+            .map(|c| c.item.id.clone())
+            .filter(|id| !id.trim().is_empty())
+    }
+
+    fn emit_comments(&self, reset: bool) {
+        let _ = self.evt_tx.send(CoreEvent::Comments {
+            video_id: self.comments.video_id.clone(),
+            reset,
+            items: self.comments.items.clone(),
+            has_more: self.comments.has_more,
+            loading: self.comments.loading,
+            error: self.comments.error.clone(),
+        });
+    }
+
+    /// 表情列表全局只加载一次；先标记已请求避免重复打开面板并发拉取，失败时复位。
+    fn ensure_emojis(&mut self) {
+        if self.comments.emojis_loaded {
+            return;
+        }
+        self.comments.emojis_loaded = true;
+        self.start_read_task(EMOJI_PATH.to_string(), String::new(), ReadPurpose::Emojis);
+    }
+
+    /// 打开评论面板：重置状态、发 loading 事件、后台加载第一页评论与（如未加载）表情。
+    fn open_comments_for(&mut self, video_id: &str) {
+        if video_id.trim().is_empty() {
+            return;
+        }
+        self.comments_open = true;
+        self.comments.reset_for_video(video_id);
+        self.emit_comments(true);
+        self.start_read_task(
+            COMMENTS_PATH.to_string(),
+            comments_query(video_id, 0, ""),
+            ReadPurpose::Comments {
+                video_id: video_id.to_string(),
+                cursor: 0,
+                insert_id: String::new(),
+            },
+        );
+        self.ensure_emojis();
+    }
+
+    fn cmd_open_comments(&mut self) {
+        let Some(video_id) = self.current_video_id() else {
+            return;
+        };
+        self.open_comments_for(&video_id);
+    }
+
+    fn cmd_close_comments(&mut self) {
+        self.comments_open = false;
+        self.comments.loading = false;
+    }
+
+    fn cmd_load_more_comments(&mut self) {
+        if !self.comments_open
+            || self.comments.loading
+            || !self.comments.has_more
+            || self.comments.video_id.is_empty()
+        {
+            return;
+        }
+        let video_id = self.comments.video_id.clone();
+        let cursor = self.comments.cursor;
+        self.comments.loading = true;
+        self.comments.error = None;
+        self.emit_comments(false);
+        self.start_read_task(
+            COMMENTS_PATH.to_string(),
+            comments_query(&video_id, cursor, ""),
+            ReadPurpose::Comments {
+                video_id,
+                cursor,
+                insert_id: String::new(),
+            },
+        );
+    }
+
+    fn cmd_load_replies(&mut self, comment_id: &str) {
+        if !self.comments_open || comment_id.is_empty() || self.comments.video_id.is_empty() {
+            return;
+        }
+        let video_id = self.comments.video_id.clone();
+        let entry = self
+            .comments
+            .replies
+            .entry(comment_id.to_string())
+            .or_default();
+        if entry.loading {
+            return;
+        }
+        *entry = ReplyState {
+            loading: true,
+            ..ReplyState::default()
+        };
+        self.start_read_task(
+            REPLIES_PATH.to_string(),
+            replies_query(&video_id, comment_id, 0, ""),
+            ReadPurpose::Replies {
+                video_id,
+                comment_id: comment_id.to_string(),
+                cursor: 0,
+                insert_id: String::new(),
+            },
+        );
+    }
+
+    fn cmd_load_more_replies(&mut self, comment_id: &str) {
+        if !self.comments_open || comment_id.is_empty() || self.comments.video_id.is_empty() {
+            return;
+        }
+        let video_id = self.comments.video_id.clone();
+        let cursor = {
+            let Some(entry) = self.comments.replies.get_mut(comment_id) else {
+                return;
+            };
+            if entry.loading || !entry.has_more || entry.cursor <= 0 {
+                return;
+            }
+            entry.loading = true;
+            entry.error = None;
+            entry.cursor
+        };
+        self.start_read_task(
+            REPLIES_PATH.to_string(),
+            replies_query(&video_id, comment_id, cursor, ""),
+            ReadPurpose::Replies {
+                video_id,
+                comment_id: comment_id.to_string(),
+                cursor,
+                insert_id: String::new(),
+            },
+        );
+    }
+
+    fn cmd_toggle_comment_like(&mut self, comment_id: &str, reply: bool) {
+        if comment_id.is_empty() || self.comments.video_id.is_empty() {
+            return;
+        }
+        if !self.has_login() {
+            let _ = self
+                .evt_tx
+                .send(CoreEvent::Error(MSG_COMMENT_NEED_LOGIN.to_string()));
+            return;
+        }
+        let Some(change) = self.comments.optimistic_comment_like(comment_id, reply) else {
+            return;
+        };
+        let _ = self.evt_tx.send(CoreEvent::CommentLikeUpdated {
+            comment_id: comment_id.to_string(),
+            liked: change.desired,
+            likes: change.after_likes,
+        });
+        let video_id = self.comments.video_id.clone();
+        let ctx = WriteContext::CommentLike {
+            video_id: video_id.clone(),
+            comment_id: comment_id.to_string(),
+            reply,
+            desired: change.desired,
+            before_liked: change.before_liked,
+            before_likes: change.before_likes,
+        };
+        let request = comment_digg_request(&video_id, comment_id, reply, change.desired);
+        self.submit_write(ctx, request);
+    }
+
+    fn cmd_fetch_image(&mut self, url: String) {
+        if !is_image_url(&url) {
+            let _ = self.evt_tx.send(CoreEvent::Image {
+                url,
+                bytes: Vec::new(),
+            });
+            return;
+        }
+        if let Some(bytes) = self.image_cache.get(&url) {
+            let _ = self.evt_tx.send(CoreEvent::Image {
+                url,
+                bytes: bytes.to_vec(),
+            });
+            return;
+        }
+        if !self.image_inflight.insert(url.clone()) {
+            return;
+        }
+        let tx = self.task_tx.clone();
+        let url_thread = url.clone();
+        let spawned = thread::Builder::new()
+            .name("mydouyin-image".to_string())
+            .spawn(move || {
+                let bytes = download_image(&url_thread);
+                let _ = tx.send(InternalEvent::ImageDone {
+                    url: url_thread,
+                    bytes,
+                });
+            });
+        if spawned.is_err() {
+            self.image_inflight.remove(&url);
+            let _ = self.evt_tx.send(CoreEvent::Image {
+                url,
+                bytes: Vec::new(),
+            });
+        }
+    }
+
+    fn handle_image_done(&mut self, url: String, bytes: Vec<u8>) {
+        self.image_inflight.remove(&url);
+        if !bytes.is_empty() {
+            self.image_cache.insert(url.clone(), bytes.clone());
+        }
+        let _ = self.evt_tx.send(CoreEvent::Image { url, bytes });
+    }
+
+    /// 处理后台读取任务返回的评论/回复/表情原始字节（在 core 线程解析并更新状态/事件）。
+    fn handle_comment_read(&mut self, purpose: ReadPurpose, result: Result<Vec<u8>, String>) {
+        match purpose {
+            ReadPurpose::Comments {
+                video_id, cursor, ..
+            } => {
+                if !self.comments_open || self.comments.video_id != video_id {
+                    return;
+                }
+                let first_page = cursor == 0;
+                match result {
+                    Ok(bytes) => match parse_comments(&bytes) {
+                        Ok(page) => {
+                            self.comments.apply_comments_page(page, first_page);
+                            self.emit_comments(first_page);
+                        }
+                        Err(err) => self.fail_comments_read(comment_read_error(&err, false)),
+                    },
+                    Err(msg) => self.fail_comments_read(normalize_comment_read_error(msg)),
+                }
+            }
+            ReadPurpose::Replies {
+                video_id,
+                comment_id,
+                cursor,
+                ..
+            } => {
+                if !self.comments_open || self.comments.video_id != video_id {
+                    return;
+                }
+                let first_page = cursor == 0;
+                match result {
+                    Ok(bytes) => match parse_replies(&bytes) {
+                        Ok(page) => {
+                            self.comments
+                                .apply_replies_page(&comment_id, page, first_page);
+                            let reply = self
+                                .comments
+                                .replies
+                                .get(&comment_id)
+                                .cloned()
+                                .unwrap_or_default();
+                            let _ = self.evt_tx.send(CoreEvent::Replies {
+                                comment_id,
+                                items: reply.items,
+                                has_more: reply.has_more,
+                                error: None,
+                            });
+                        }
+                        Err(err) => {
+                            self.fail_replies_read(&comment_id, comment_read_error(&err, true))
+                        }
+                    },
+                    Err(msg) => {
+                        self.fail_replies_read(&comment_id, normalize_comment_read_error(msg))
+                    }
+                }
+            }
+            ReadPurpose::Emojis => match result {
+                Ok(bytes) => match parse_emojis(&bytes) {
+                    Ok(emojis) => {
+                        self.comments.emojis = emojis.clone();
+                        self.comments.emojis_loaded = true;
+                        let _ = self.evt_tx.send(CoreEvent::Emojis { items: emojis });
+                    }
+                    Err(_) => {
+                        self.comments.emojis_loaded = false;
+                    }
+                },
+                Err(_) => {
+                    self.comments.emojis_loaded = false;
+                }
+            },
+            _ => {}
+        }
+    }
+
+    fn fail_comments_read(&mut self, message: String) {
+        self.comments.loading = false;
+        self.comments.error = Some(message);
+        self.emit_comments(false);
+    }
+
+    fn fail_replies_read(&mut self, comment_id: &str, message: String) {
+        self.comments.fail_replies(comment_id, message.clone());
+        let reply = self
+            .comments
+            .replies
+            .get(comment_id)
+            .cloned()
+            .unwrap_or_default();
+        let _ = self.evt_tx.send(CoreEvent::Replies {
+            comment_id: comment_id.to_string(),
+            items: reply.items,
+            has_more: reply.has_more,
+            error: Some(message),
+        });
     }
 
     // --- 账号命令 -----------------------------------------------------------
@@ -3335,8 +3817,15 @@ impl CoreState {
             UiCommand::ToggleLike => self.cmd_toggle_like(),
             UiCommand::ToggleCollect => self.cmd_toggle_collect(),
             UiCommand::ToggleFollow => self.cmd_toggle_follow(),
-            UiCommand::OpenComments => self.comments_open = true,
-            UiCommand::CloseComments => self.comments_open = false,
+            UiCommand::OpenComments => self.cmd_open_comments(),
+            UiCommand::CloseComments => self.cmd_close_comments(),
+            UiCommand::LoadMoreComments => self.cmd_load_more_comments(),
+            UiCommand::LoadReplies { comment_id } => self.cmd_load_replies(&comment_id),
+            UiCommand::LoadMoreReplies { comment_id } => self.cmd_load_more_replies(&comment_id),
+            UiCommand::ToggleCommentLike { comment_id, reply } => {
+                self.cmd_toggle_comment_like(&comment_id, reply)
+            }
+            UiCommand::FetchImage { url } => self.cmd_fetch_image(url),
             UiCommand::Shutdown => return true,
         }
         false

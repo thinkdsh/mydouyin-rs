@@ -302,6 +302,11 @@ fn run() -> Result<bool, String> {
                 | CoreEvent::VerifyState { .. }
                 | CoreEvent::ReadData { .. }
                 | CoreEvent::Interaction(_)
+                | CoreEvent::Comments { .. }
+                | CoreEvent::Replies { .. }
+                | CoreEvent::Emojis { .. }
+                | CoreEvent::CommentLikeUpdated { .. }
+                | CoreEvent::Image { .. }
                 | CoreEvent::PlaybackState { .. } => {}
             },
             Err(RecvTimeoutError::Timeout) => {}

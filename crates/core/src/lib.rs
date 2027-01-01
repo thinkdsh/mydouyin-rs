@@ -7,8 +7,10 @@
 pub mod secure;
 
 pub mod accounts;
+pub mod comments;
 pub mod cookies;
 pub mod history;
+pub mod images;
 pub mod paths;
 pub mod runtime;
 pub mod settings;

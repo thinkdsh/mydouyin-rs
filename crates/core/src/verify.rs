@@ -143,6 +143,9 @@ pub enum WriteContext {
         comment_id: String,
         reply: bool,
         desired: bool,
+        /// 乐观更新前的点赞状态与赞数（字段级回滚用，Task 6 评论赞）。
+        before_liked: bool,
+        before_likes: i64,
     },
     PublishComment {
         video_id: String,

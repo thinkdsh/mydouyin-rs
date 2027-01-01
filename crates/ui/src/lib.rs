@@ -5,6 +5,7 @@
 
 pub mod accounts_ui;
 pub mod app;
+pub mod comments;
 pub mod layout;
 pub mod settings_panel;
 pub mod shortcuts;

@@ -8,3 +8,4 @@ eframe = { version = "0.38.1", default-features = false, features = ["wgpu", "de
 mydouyin-core = { path = "../core" }
 mydouyin-media = { path = "../media" }
 png = "0.18"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif"] }

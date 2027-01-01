@@ -19,6 +19,7 @@ use crate::accounts_ui::{
     import_submitted_successfully, is_current_account, login_banner_text, MSG_BUSY_HINT,
     MSG_IMPORT_PLACEHOLDER,
 };
+use crate::comments::CommentsPanel;
 use crate::layout::{compute_video_layout, ScaleMode};
 use crate::settings_panel::{format_time, rate_label, truncate_chars, RATE_OPTIONS, SMART_QUALITY};
 use crate::shortcuts::{self, ShortcutAction};
@@ -88,8 +89,8 @@ pub struct MydouyinApp {
     error_banner: Option<String>,
     /// 当前视频互动状态（来自 `CoreEvent::Interaction`，含乐观更新与回滚）。
     interaction: Option<InteractionSnapshot>,
-    /// 评论抽屉开关本地状态（X 快捷键切换；Task 6 渲染实际评论面板）。
-    comments_open: bool,
+    /// 评论抽屉视图状态（X 快捷键/评论按钮切换，面板渲染与图片/表情缓存）。
+    comments: CommentsPanel,
     shot: Option<PathBuf>,
     shot_requested: bool,
     frames_shown: u64,
@@ -141,7 +142,7 @@ impl MydouyinApp {
             scale_mode: ScaleMode::Fit,
             error_banner: None,
             interaction: None,
-            comments_open: false,
+            comments: CommentsPanel::new(),
             shot,
             shot_requested: false,
             frames_shown: 0,
@@ -156,7 +157,7 @@ impl MydouyinApp {
     }
 
     /// 排空核心事件并更新本地状态；返回最近一帧用于纹理上传。
-    fn drain_events(&mut self) -> Option<Arc<VideoFrame>> {
+    fn drain_events(&mut self, ctx: &egui::Context) -> Option<Arc<VideoFrame>> {
         let mut latest = None;
         while let Some(evt) = self.handle.try_recv() {
             match evt {
@@ -256,7 +257,15 @@ impl MydouyinApp {
                         self.verify_scene = None;
                     }
                 }
-                // Task 6 消费后台读取结果；当前 UI 暂无页面读取展示，忽略。
+                // 评论/回复/表情/评论赞/图片事件交给评论面板状态处理。
+                CoreEvent::Comments { .. }
+                | CoreEvent::Replies { .. }
+                | CoreEvent::Emojis { .. }
+                | CoreEvent::CommentLikeUpdated { .. }
+                | CoreEvent::Image { .. } => {
+                    self.comments.handle_event(evt, ctx);
+                }
+                // 后台读取原始结果透传事件（评论读取已在 core 解析并转成 Comments/Replies/Emojis）。
                 CoreEvent::ReadData { .. } => {}
                 CoreEvent::Interaction(snapshot) => self.interaction = Some(snapshot),
                 CoreEvent::Error(msg) => self.error_banner = Some(msg),
@@ -323,15 +332,7 @@ impl MydouyinApp {
             }
             ShortcutAction::ToggleLike => self.handle.send(UiCommand::ToggleLike),
             ShortcutAction::ToggleCollect => self.handle.send(UiCommand::ToggleCollect),
-            ShortcutAction::ToggleComments => {
-                // 验证进行中不切换评论抽屉（与其它面板一致，由验证模态独占交互）。
-                if self.verify_active {
-                    return;
-                }
-                let (next, cmd) = comments_toggle(self.comments_open);
-                self.comments_open = next;
-                self.handle.send(cmd);
-            }
+            ShortcutAction::ToggleComments => self.toggle_comments(),
             ShortcutAction::Escape => {
                 // 验证进行中不可关闭模态，也不响应 Escape 关闭其他面板。
                 if self.verify_active {
@@ -345,11 +346,28 @@ impl MydouyinApp {
                     self.show_settings = false;
                     self.show_history = false;
                     self.show_account_panel = false;
+                } else if self.comments.open {
+                    self.comments.close();
+                    self.handle.send(UiCommand::CloseComments);
                 } else if self.clear_screen {
                     self.clear_screen = false;
                 }
             }
         }
+    }
+
+    /// 切换评论抽屉（X 快捷键 / 评论按钮）；验证进行中不切换。
+    fn toggle_comments(&mut self) {
+        if self.verify_active {
+            return;
+        }
+        let (next, cmd) = comments_toggle(self.comments.open);
+        if next {
+            self.comments.begin_open();
+        } else {
+            self.comments.close();
+        }
+        self.handle.send(cmd);
     }
 
     /// 处理本帧键盘事件（文本输入/控件聚焦时不拦截）并刷新叠加层活跃时间。
@@ -401,6 +419,7 @@ impl MydouyinApp {
             || self.verify_active
             || self.verify_message.is_some()
             || self.error_banner.is_some()
+            || self.comments.open
         {
             self.controls_visible = true;
             if hovering_bottom || !self.playing || self.ended {
@@ -418,6 +437,7 @@ impl MydouyinApp {
             && self.login_message.is_none()
             && !self.verify_active
             && self.verify_message.is_none()
+            && !self.comments.open
             && now.duration_since(self.last_activity) > OVERLAY_IDLE
         {
             self.controls_visible = false;
@@ -517,6 +537,7 @@ impl MydouyinApp {
         let mut toggle_settings = false;
         let mut toggle_history = false;
         let mut toggle_clear = false;
+        let mut toggle_comments = false;
 
         egui::Area::new(egui::Id::unique("bottom_controls"))
             .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -8.0))
@@ -704,6 +725,9 @@ impl MydouyinApp {
                             if ui.selectable_label(self.show_history, "历史").clicked() {
                                 toggle_history = true;
                             }
+                            if ui.selectable_label(self.comments.open, "评论").clicked() {
+                                toggle_comments = true;
+                            }
                         });
                     });
             });
@@ -735,6 +759,9 @@ impl MydouyinApp {
         }
         if toggle_clear {
             self.clear_screen = !self.clear_screen;
+        }
+        if toggle_comments {
+            self.toggle_comments();
         }
     }
 
@@ -1077,7 +1104,7 @@ impl eframe::App for MydouyinApp {
         let ctx = ui.ctx().clone();
 
         // 1. 排空核心事件并上传最新帧。
-        if let Some(frame) = self.drain_events() {
+        if let Some(frame) = self.drain_events(&ctx) {
             self.upload_frame(&ctx, &frame);
         }
 
@@ -1114,6 +1141,14 @@ impl eframe::App for MydouyinApp {
                 .default_size(300.0)
                 .show(ui, |ui| {
                     self.show_account_panel_contents(ui);
+                });
+        }
+        if !self.mini_mode && self.comments.open {
+            egui::Panel::right("comments_side")
+                .resizable(false)
+                .default_size(360.0)
+                .show(ui, |ui| {
+                    self.comments.show(ui, &self.handle);
                 });
         }
 

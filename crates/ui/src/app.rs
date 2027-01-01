@@ -1,0 +1,800 @@
+//! 主界面壳：视频上屏、叠加控制条、快捷键、侧栏与自动截图。
+//!
+//! UI 不直接访问网络：所有播放/设置/历史操作都通过 [`CoreHandle`] 发送
+//! [`UiCommand`]，并在每帧从核心事件通道排空 [`CoreEvent`] 更新界面状态。
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use eframe::egui;
+use mydouyin_core::history::HistoryEntry;
+use mydouyin_core::runtime::{CoreEvent, CoreHandle, UiCommand};
+use mydouyin_core::settings::Settings;
+use mydouyin_media::mf::VideoFrame;
+
+use crate::layout::{compute_video_layout, ScaleMode};
+use crate::settings_panel::{format_time, rate_label, truncate_chars, RATE_OPTIONS, SMART_QUALITY};
+use crate::shortcuts::{self, ShortcutAction};
+
+/// A/D 快退/快进步长（毫秒）。
+const SEEK_STEP_MS: i64 = 5_000;
+/// 播放中无输入时叠加控制层的自动隐藏时间。
+const OVERLAY_IDLE: Duration = Duration::from_secs(3);
+/// 截图模式：至少展示过这么多帧即可触发。
+const SHOT_MIN_FRAMES: u64 = 10;
+/// 截图模式：最长等待时间（网络过慢/无帧时兜底截图后退出）。
+const SHOT_TIMEOUT: Duration = Duration::from_secs(8);
+const MINI_SIZE: [f32; 2] = [360.0, 202.0];
+const NORMAL_SIZE: [f32; 2] = [1280.0, 800.0];
+/// 指针位于窗口底部该高度内时保持控制条可见。
+const BOTTOM_HOVER_PX: f32 = 96.0;
+/// 退出时留给 core 线程持久化进度/设置的宽限时间。
+const SHUTDOWN_GRACE: Duration = Duration::from_millis(250);
+
+/// 当前播放视频的展示元信息（来自 `CoreEvent::VideoStarted`）。
+#[derive(Debug, Clone)]
+struct CurrentMeta {
+    desc: String,
+    author: String,
+    qualities: Vec<String>,
+    quality: String,
+    resumed_from_ms: i64,
+}
+
+pub struct MydouyinApp {
+    handle: CoreHandle,
+    tex: Option<egui::TextureHandle>,
+    video_size: [usize; 2],
+    meta: Option<CurrentMeta>,
+    progress_ms: i64,
+    duration_ms: i64,
+    playing: bool,
+    ended: bool,
+    rate: f32,
+    volume: f32,
+    muted: bool,
+    loop_one: bool,
+    settings: Settings,
+    history: Vec<HistoryEntry>,
+    show_settings: bool,
+    show_history: bool,
+    fullscreen: bool,
+    mini_mode: bool,
+    clear_screen: bool,
+    scale_mode: ScaleMode,
+    error_banner: Option<String>,
+    shot: Option<PathBuf>,
+    shot_requested: bool,
+    frames_shown: u64,
+    // --- 内部交互状态 ---
+    seeking: bool,
+    controls_visible: bool,
+    last_activity: Instant,
+    started_at: Instant,
+    shot_done: Arc<AtomicBool>,
+    close_sent: bool,
+    shutdown_sent: bool,
+}
+
+impl MydouyinApp {
+    pub fn new(handle: CoreHandle, shot: Option<PathBuf>) -> Self {
+        let settings = Settings::default();
+        let now = Instant::now();
+        Self {
+            handle,
+            tex: None,
+            video_size: [0, 0],
+            meta: None,
+            progress_ms: 0,
+            duration_ms: 0,
+            playing: false,
+            ended: false,
+            rate: settings.default_rate,
+            volume: settings.volume,
+            muted: settings.muted,
+            loop_one: settings.loop_one,
+            settings,
+            history: Vec::new(),
+            show_settings: false,
+            show_history: false,
+            fullscreen: false,
+            mini_mode: false,
+            clear_screen: false,
+            scale_mode: ScaleMode::Fit,
+            error_banner: None,
+            shot,
+            shot_requested: false,
+            frames_shown: 0,
+            seeking: false,
+            controls_visible: true,
+            last_activity: now,
+            started_at: now,
+            shot_done: Arc::new(AtomicBool::new(false)),
+            close_sent: false,
+            shutdown_sent: false,
+        }
+    }
+
+    /// 排空核心事件并更新本地状态；返回最近一帧用于纹理上传。
+    fn drain_events(&mut self) -> Option<Arc<VideoFrame>> {
+        let mut latest = None;
+        while let Some(evt) = self.handle.try_recv() {
+            match evt {
+                CoreEvent::Frame(f) => latest = Some(f),
+                CoreEvent::VideoStarted {
+                    desc,
+                    author,
+                    width,
+                    height,
+                    duration_ms,
+                    quality,
+                    qualities,
+                    resumed_from_ms,
+                    ..
+                } => {
+                    let _ = (width, height);
+                    self.meta = Some(CurrentMeta {
+                        desc,
+                        author,
+                        qualities,
+                        quality,
+                        resumed_from_ms,
+                    });
+                    if duration_ms > 0 {
+                        self.duration_ms = duration_ms;
+                    }
+                    self.progress_ms = resumed_from_ms.max(0);
+                    self.ended = false;
+                    self.seeking = false;
+                    self.error_banner = None;
+                    self.last_activity = Instant::now();
+                    self.controls_visible = true;
+                }
+                CoreEvent::Progress {
+                    position_ms,
+                    duration_ms,
+                } => {
+                    if !self.seeking {
+                        self.progress_ms = position_ms;
+                    }
+                    if duration_ms > 0 {
+                        self.duration_ms = duration_ms;
+                    }
+                }
+                CoreEvent::PlaybackState {
+                    playing,
+                    ended,
+                    rate,
+                    volume,
+                    muted,
+                    loop_one,
+                } => {
+                    self.playing = playing;
+                    self.ended = ended;
+                    self.rate = rate;
+                    self.volume = volume;
+                    self.muted = muted;
+                    self.loop_one = loop_one;
+                }
+                CoreEvent::Settings(s) => {
+                    self.rate = s.default_rate;
+                    self.volume = s.volume;
+                    self.muted = s.muted;
+                    self.loop_one = s.loop_one;
+                    self.settings = s;
+                }
+                CoreEvent::History(h) => self.history = h,
+                CoreEvent::Error(msg) => self.error_banner = Some(msg),
+            }
+        }
+        latest
+    }
+
+    fn upload_frame(&mut self, ctx: &egui::Context, frame: &Arc<VideoFrame>) {
+        let w = frame.width as usize;
+        let h = frame.height as usize;
+        if w == 0 || h == 0 || frame.rgba.len() < w * h * 4 {
+            return;
+        }
+        let image = egui::ColorImage::from_rgba_unmultiplied([w, h], &frame.rgba);
+        match &mut self.tex {
+            Some(tex) => tex.set(image, egui::TextureOptions::LINEAR),
+            None => {
+                self.tex =
+                    Some(ctx.load_texture("video_frame", image, egui::TextureOptions::LINEAR));
+            }
+        }
+        self.video_size = [w, h];
+        self.frames_shown += 1;
+    }
+
+    fn set_fullscreen(&mut self, ctx: &egui::Context, next: bool) {
+        self.fullscreen = next;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(next));
+    }
+
+    fn set_mini(&mut self, ctx: &egui::Context, mini: bool) {
+        self.mini_mode = mini;
+        let size = if mini { MINI_SIZE } else { NORMAL_SIZE };
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+            size[0], size[1],
+        )));
+        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(if mini {
+            egui::WindowLevel::AlwaysOnTop
+        } else {
+            egui::WindowLevel::Normal
+        }));
+    }
+
+    fn apply_action(&mut self, ctx: &egui::Context, action: ShortcutAction) {
+        match action {
+            ShortcutAction::TogglePlay => self.handle.send(UiCommand::PlayPause),
+            ShortcutAction::PrevVideo => self.handle.send(UiCommand::Prev),
+            ShortcutAction::NextVideo => self.handle.send(UiCommand::Next),
+            ShortcutAction::SeekBack => self.handle.send(UiCommand::SeekBy(-SEEK_STEP_MS)),
+            ShortcutAction::SeekForward => self.handle.send(UiCommand::SeekBy(SEEK_STEP_MS)),
+            ShortcutAction::ToggleMute => {
+                self.muted = !self.muted;
+                self.handle.send(UiCommand::SetMuted(self.muted));
+            }
+            ShortcutAction::ToggleFullscreen => {
+                let next = !self.fullscreen;
+                self.set_fullscreen(ctx, next);
+            }
+            ShortcutAction::Escape => {
+                if self.fullscreen {
+                    self.set_fullscreen(ctx, false);
+                } else if self.show_settings || self.show_history {
+                    self.show_settings = false;
+                    self.show_history = false;
+                } else if self.clear_screen {
+                    self.clear_screen = false;
+                }
+            }
+        }
+    }
+
+    /// 处理本帧键盘事件（文本输入/控件聚焦时不拦截）并刷新叠加层活跃时间。
+    fn handle_keyboard(&mut self, ctx: &egui::Context) {
+        let wants_typing = ctx.egui_wants_keyboard_input();
+        let mut action: Option<ShortcutAction> = None;
+        let had_input =
+            ctx.input(|i| !i.events.is_empty() || i.pointer.delta() != egui::Vec2::ZERO);
+        ctx.input(|i| {
+            for ev in &i.events {
+                if let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } = ev
+                {
+                    if let Some(a) = shortcuts::action_for(*key, *modifiers, wants_typing) {
+                        action = Some(a);
+                    }
+                }
+            }
+        });
+        if had_input {
+            self.last_activity = Instant::now();
+            self.controls_visible = true;
+        }
+        if let Some(a) = action {
+            self.apply_action(ctx, a);
+        }
+    }
+
+    /// 计算叠加控制层是否应当显示。
+    fn update_overlay_visibility(&mut self, ctx: &egui::Context) -> bool {
+        let now = Instant::now();
+        let hovering_bottom = ctx.pointer_hover_pos().is_some_and(|p| {
+            let screen = ctx.content_rect();
+            p.y >= screen.max.y - BOTTOM_HOVER_PX
+        });
+        if hovering_bottom
+            || !self.playing
+            || self.ended
+            || self.show_settings
+            || self.show_history
+            || self.error_banner.is_some()
+        {
+            self.controls_visible = true;
+            if hovering_bottom || !self.playing || self.ended {
+                self.last_activity = now;
+            }
+        }
+        if self.playing
+            && !self.ended
+            && !hovering_bottom
+            && now.duration_since(self.last_activity) > OVERLAY_IDLE
+        {
+            self.controls_visible = false;
+        }
+        // 截图模式强制显示控制条，确保截图包含视频与控件。
+        !self.clear_screen && (self.controls_visible || self.shot.is_some() || !self.playing)
+    }
+
+    fn show_central(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(egui::Color32::BLACK))
+            .show(ui, |ui| {
+                let avail = ui.available_size();
+                let (rect, response) = ui.allocate_exact_size(avail, egui::Sense::click());
+                if let Some(tex) = &self.tex {
+                    let l = compute_video_layout(
+                        rect.width(),
+                        rect.height(),
+                        self.video_size[0] as f32,
+                        self.video_size[1] as f32,
+                        self.scale_mode,
+                    );
+                    if l.w > 0.0 && l.h > 0.0 {
+                        let target = egui::Rect::from_min_size(
+                            rect.min + egui::vec2(l.x, l.y),
+                            egui::vec2(l.w, l.h),
+                        );
+                        let uv = egui::Rect::from_min_max(
+                            egui::pos2(l.u0, l.v0),
+                            egui::pos2(l.u1, l.v1),
+                        );
+                        ui.painter()
+                            .image(tex.id(), target, uv, egui::Color32::WHITE);
+                    }
+                } else {
+                    ui.painter().text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "加载中…",
+                        egui::FontId::proportional(24.0),
+                        egui::Color32::from_gray(200),
+                    );
+                }
+                if response.clicked() {
+                    if self.clear_screen {
+                        // 清屏状态下点击画面恢复叠加层，避免无法再次操作。
+                        self.clear_screen = false;
+                    } else {
+                        self.handle.send(UiCommand::PlayPause);
+                    }
+                }
+                let _ = ctx;
+            });
+    }
+
+    fn show_top_overlay(&self, ctx: &egui::Context) {
+        let Some(meta) = &self.meta else {
+            return;
+        };
+        egui::Area::new(egui::Id::unique("top_overlay"))
+            .anchor(egui::Align2::LEFT_TOP, egui::vec2(12.0, 10.0))
+            .order(egui::Order::Foreground)
+            .interactable(false)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(egui::Color32::from_black_alpha(140))
+                    .inner_margin(egui::Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new(format!("@{}", meta.author))
+                                .color(egui::Color32::WHITE)
+                                .strong(),
+                        );
+                        if !meta.desc.trim().is_empty() {
+                            ui.label(
+                                egui::RichText::new(truncate_chars(&meta.desc, 80))
+                                    .color(egui::Color32::from_gray(220)),
+                            );
+                        }
+                        if meta.resumed_from_ms > 0 {
+                            ui.small(format!(
+                                "已从 {} 续播 · 清晰度 {}",
+                                format_time(meta.resumed_from_ms),
+                                meta.quality
+                            ));
+                        } else if !meta.quality.is_empty() {
+                            ui.small(format!("清晰度 {}", meta.quality));
+                        }
+                    });
+            });
+    }
+
+    fn show_bottom_controls(&mut self, ctx: &egui::Context, bar_w: f32) {
+        let mut cmds: Vec<UiCommand> = Vec::new();
+        let mut toggle_fullscreen = false;
+        let mut toggle_mini = false;
+        let mut toggle_settings = false;
+        let mut toggle_history = false;
+        let mut toggle_clear = false;
+
+        egui::Area::new(egui::Id::unique("bottom_controls"))
+            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -8.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(egui::Color32::from_black_alpha(170))
+                    .inner_margin(egui::Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.set_width(bar_w);
+
+                        // 进度条（拖动期间暂停由 Progress 事件覆盖进度；释放或点击时提交 Seek）。
+                        let dur = self.duration_ms.max(0);
+                        let mut pos = self.progress_ms.clamp(0, dur.max(0)) as f64;
+                        let resp = ui.add_sized(
+                            [bar_w, 18.0],
+                            egui::Slider::new(&mut pos, 0.0..=(dur as f64).max(1.0))
+                                .show_value(false),
+                        );
+                        if resp.dragged() {
+                            self.seeking = true;
+                        }
+                        if resp.changed() {
+                            self.progress_ms = pos.round() as i64;
+                        }
+                        let committed = resp.drag_stopped() || (resp.changed() && !resp.dragged());
+                        if committed {
+                            self.seeking = false;
+                            if dur > 0 {
+                                cmds.push(UiCommand::Seek(pos.round() as i64));
+                            }
+                        }
+
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(format!(
+                                "{} / {}",
+                                format_time(self.progress_ms),
+                                format_time(self.duration_ms)
+                            ));
+                            if ui.button("上一条").clicked() {
+                                cmds.push(UiCommand::Prev);
+                            }
+                            let play_label = if self.ended {
+                                "重播"
+                            } else if self.playing {
+                                "暂停"
+                            } else {
+                                "播放"
+                            };
+                            if ui.button(play_label).clicked() {
+                                cmds.push(UiCommand::PlayPause);
+                            }
+                            if ui.button("下一条").clicked() {
+                                cmds.push(UiCommand::Next);
+                            }
+
+                            if self.mini_mode {
+                                if ui.button("还原").clicked() {
+                                    toggle_mini = true;
+                                }
+                                return;
+                            }
+
+                            // 清晰度："智能" + 当前视频可用清晰度（去重）。
+                            let mut options: Vec<String> = vec![SMART_QUALITY.to_string()];
+                            if let Some(meta) = &self.meta {
+                                for name in &meta.qualities {
+                                    if !name.is_empty() && !options.contains(name) {
+                                        options.push(name.clone());
+                                    }
+                                }
+                            }
+                            let mut quality = self.settings.quality.clone();
+                            egui::ComboBox::from_id_salt("quality_combo")
+                                .selected_text(quality.clone())
+                                .width(78.0)
+                                .show_ui(ui, |ui| {
+                                    for opt in &options {
+                                        ui.selectable_value(&mut quality, opt.clone(), opt);
+                                    }
+                                });
+                            if quality != self.settings.quality {
+                                self.settings.quality = quality.clone();
+                                cmds.push(UiCommand::SetQuality(quality));
+                            }
+
+                            // 倍速。
+                            let mut rate = self.rate;
+                            egui::ComboBox::from_id_salt("rate_combo")
+                                .selected_text(rate_label(rate))
+                                .width(68.0)
+                                .show_ui(ui, |ui| {
+                                    for opt in RATE_OPTIONS {
+                                        ui.selectable_value(&mut rate, opt, rate_label(opt));
+                                    }
+                                });
+                            if (rate - self.rate).abs() > f32::EPSILON {
+                                self.rate = rate;
+                                self.settings.default_rate = rate;
+                                cmds.push(UiCommand::SetRate(rate));
+                            }
+
+                            // 静音 + 音量。
+                            let mute_label = if self.muted { "取消静音" } else { "静音" };
+                            if ui.button(mute_label).clicked() {
+                                self.muted = !self.muted;
+                                cmds.push(UiCommand::SetMuted(self.muted));
+                            }
+                            let mut volume = self.volume;
+                            let vresp = ui.add_sized(
+                                [80.0, 18.0],
+                                egui::Slider::new(&mut volume, 0.0..=1.0).show_value(false),
+                            );
+                            if vresp.changed() {
+                                self.volume = volume;
+                                cmds.push(UiCommand::SetVolume(volume));
+                            }
+
+                            // 循环单集。
+                            let loop_label = if self.loop_one {
+                                "循环:开"
+                            } else {
+                                "循环:关"
+                            };
+                            if ui.selectable_label(self.loop_one, loop_label).clicked() {
+                                self.loop_one = !self.loop_one;
+                                cmds.push(UiCommand::ToggleLoop);
+                            }
+
+                            // 缩放模式（本地状态循环 Fit→Fill→Stretch）。
+                            if ui
+                                .button(format!("缩放:{}", self.scale_mode.label()))
+                                .clicked()
+                            {
+                                self.scale_mode = self.scale_mode.cycle();
+                            }
+
+                            if ui.selectable_label(self.clear_screen, "清屏").clicked() {
+                                toggle_clear = true;
+                            }
+                            if ui.button("小窗").clicked() {
+                                toggle_mini = true;
+                            }
+                            if ui.button("全屏").clicked() {
+                                toggle_fullscreen = true;
+                            }
+                            if ui.selectable_label(self.show_settings, "设置").clicked() {
+                                toggle_settings = true;
+                            }
+                            if ui.selectable_label(self.show_history, "历史").clicked() {
+                                toggle_history = true;
+                            }
+                        });
+                    });
+            });
+
+        for cmd in cmds {
+            self.handle.send(cmd);
+        }
+        if toggle_mini {
+            let next = !self.mini_mode;
+            self.set_mini(ctx, next);
+        }
+        if toggle_fullscreen {
+            let next = !self.fullscreen;
+            self.set_fullscreen(ctx, next);
+        }
+        if toggle_settings {
+            self.show_settings = !self.show_settings;
+            if self.show_settings {
+                self.show_history = false;
+            }
+        }
+        if toggle_history {
+            self.show_history = !self.show_history;
+            if self.show_history {
+                self.show_settings = false;
+            }
+        }
+        if toggle_clear {
+            self.clear_screen = !self.clear_screen;
+        }
+    }
+
+    fn show_error_banner(&mut self, ctx: &egui::Context) {
+        let Some(msg) = self.error_banner.clone() else {
+            return;
+        };
+        let mut retry = false;
+        let mut close = false;
+        egui::Area::new(egui::Id::unique("error_banner"))
+            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 10.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(egui::Color32::from_rgb(120, 24, 24))
+                    .inner_margin(egui::Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(&msg).color(egui::Color32::WHITE));
+                            if ui.button("重试").clicked() {
+                                retry = true;
+                            }
+                            if ui.button("关闭").clicked() {
+                                close = true;
+                            }
+                        });
+                    });
+            });
+        if retry {
+            self.error_banner = None;
+            self.handle.send(UiCommand::ReloadFeed);
+        }
+        if close {
+            self.error_banner = None;
+        }
+    }
+
+    fn handle_screenshot(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.shot.clone() else {
+            return;
+        };
+        if !self.shot_requested {
+            let ready =
+                self.frames_shown >= SHOT_MIN_FRAMES || self.started_at.elapsed() >= SHOT_TIMEOUT;
+            if ready {
+                self.shot_requested = true;
+                let done = self.shot_done.clone();
+                let frames_shown = self.frames_shown;
+                ctx.request_screenshot(move |img| {
+                    match save_png(&path, &img) {
+                        Ok(()) => {
+                            let size = img.resolution();
+                            let (mean, frac) = image_stats(&img);
+                            println!(
+                                "screenshot saved: {} ({}x{}, mean_luma={:.1}, non_black_frac={:.3}, frames_shown={})",
+                                path.display(),
+                                size[0],
+                                size[1],
+                                mean,
+                                frac,
+                                frames_shown
+                            );
+                        }
+                        Err(e) => eprintln!("screenshot save failed: {e}"),
+                    }
+                    done.store(true, Ordering::SeqCst);
+                });
+            }
+        }
+        if self.shot_requested && self.shot_done.load(Ordering::SeqCst) && !self.close_sent {
+            self.close_sent = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+}
+
+impl Drop for MydouyinApp {
+    fn drop(&mut self) {
+        // 窗口关闭/退出时通知 core 持久化进度与设置，并短暂等待其落盘。
+        self.handle.send(UiCommand::Shutdown);
+        std::thread::sleep(SHUTDOWN_GRACE);
+    }
+}
+
+impl eframe::App for MydouyinApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+
+        // 1. 排空核心事件并上传最新帧。
+        if let Some(frame) = self.drain_events() {
+            self.upload_frame(&ctx, &frame);
+        }
+
+        // 2. 窗口关闭请求：尽早通知 core 退出并落盘。
+        if ctx.input(|i| i.viewport().close_requested()) && !self.shutdown_sent {
+            self.shutdown_sent = true;
+            self.handle.send(UiCommand::Shutdown);
+        }
+
+        // 3. 快捷键与叠加层活跃状态。
+        self.handle_keyboard(&ctx);
+        let show_controls = self.update_overlay_visibility(&ctx);
+
+        // 4. 侧栏（小窗模式隐藏）。
+        if !self.mini_mode && self.show_settings {
+            egui::Panel::right("settings_side")
+                .resizable(false)
+                .default_size(300.0)
+                .show(ui, |ui| {
+                    crate::settings_panel::show_settings(ui, &mut self.settings, &self.handle);
+                });
+        }
+        if !self.mini_mode && self.show_history {
+            egui::Panel::right("history_side")
+                .resizable(false)
+                .default_size(300.0)
+                .show(ui, |ui| {
+                    crate::settings_panel::show_history(ui, &self.history, &self.handle);
+                });
+        }
+
+        // 5. 中央视频区域。
+        self.show_central(ui, &ctx);
+
+        // 6. 叠加层。
+        let screen_w = ctx.content_rect().width();
+        let bar_w = if self.mini_mode {
+            (screen_w - 24.0).clamp(200.0, 360.0)
+        } else {
+            (screen_w - 40.0).clamp(240.0, 1180.0)
+        };
+        if show_controls {
+            if !self.mini_mode {
+                self.show_top_overlay(&ctx);
+            }
+            self.show_bottom_controls(&ctx, bar_w);
+        }
+        self.show_error_banner(&ctx);
+
+        // 7. 自动截图模式。
+        self.handle_screenshot(&ctx);
+
+        ctx.request_repaint_after(Duration::from_millis(16));
+    }
+}
+
+fn image_stats(img: &egui::ColorImage) -> (f32, f32) {
+    let pixels = img.pixels();
+    let total = pixels.len();
+    let mut sum = 0.0f32;
+    let mut non_black = 0usize;
+    for p in pixels {
+        let luma = 0.299 * p.r() as f32 + 0.587 * p.g() as f32 + 0.114 * p.b() as f32;
+        sum += luma;
+        if luma > 16.0 {
+            non_black += 1;
+        }
+    }
+    (
+        sum / total.max(1) as f32,
+        non_black as f32 / total.max(1) as f32,
+    )
+}
+
+fn save_png(path: &Path, img: &egui::ColorImage) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let file = std::fs::File::create(path)?;
+    let w = std::io::BufWriter::new(file);
+    let size = img.resolution();
+    let mut enc = png::Encoder::new(w, size[0] as u32, size[1] as u32);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    let mut writer = enc.write_header()?;
+    let mut raw = Vec::with_capacity(img.pixels().len() * 4);
+    for p in img.pixels() {
+        raw.extend_from_slice(&p.to_array());
+    }
+    writer.write_image_data(&raw)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn image_stats_detects_black_and_colored_images() {
+        let black = egui::ColorImage::from_rgba_unmultiplied(
+            [2, 2],
+            &[0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255],
+        );
+        let (mean, frac) = image_stats(&black);
+        assert_eq!(mean, 0.0);
+        assert_eq!(frac, 0.0);
+
+        let white = egui::ColorImage::from_rgba_unmultiplied(
+            [2, 2],
+            &[
+                255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+            ],
+        );
+        let (mean, frac) = image_stats(&white);
+        assert!((mean - 255.0).abs() < 0.01);
+        assert_eq!(frac, 1.0);
+    }
+}

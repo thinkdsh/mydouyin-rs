@@ -4,3 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["wgpu", "default_fonts"] }
+mydouyin-core = { path = "../core" }
+mydouyin-media = { path = "../media" }
+png = "0.18"

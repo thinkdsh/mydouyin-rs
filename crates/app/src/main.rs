@@ -1,11 +1,40 @@
 //! mydouyin-app：应用入口 crate。
 //!
-//! 负责启动流程、单实例、窗口生命周期、命令行恢复参数（`--resume`）、
-//! 全局事件调度与自动更新编排。功能实现见后续里程碑。
+//! 负责启动流程、单实例、窗口生命周期、命令行参数（`--config-dir` / `--shot`）、
+//! 全局事件调度与自动更新编排。
+
+use std::path::PathBuf;
 
 fn main() {
-    println!(
-        "mydouyin-rs {}（骨架阶段，功能尚未实现）",
-        env!("CARGO_PKG_VERSION")
-    );
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut config_dir: Option<PathBuf> = None;
+    let mut shot: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--config-dir" => {
+                i += 1;
+                config_dir = args.get(i).map(PathBuf::from);
+            }
+            "--shot" => {
+                i += 1;
+                shot = args.get(i).map(PathBuf::from);
+            }
+            "-h" | "--help" => {
+                println!("usage: mydouyin-rs [--config-dir <dir>] [--shot <out.png>]");
+                return;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let dir = mydouyin_core::paths::data_dir(config_dir);
+    let handle = mydouyin_core::runtime::CoreHandle::spawn(dir.clone()).unwrap_or_else(|e| {
+        eprintln!("startup failed: {e}");
+        std::process::exit(1);
+    });
+    if let Err(e) = mydouyin_ui::run(handle, shot) {
+        eprintln!("ui failed: {e}");
+        std::process::exit(1);
+    }
 }

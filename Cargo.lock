@@ -1704,6 +1704,12 @@ dependencies = [
 [[package]]
 name = "mydouyin-ui"
 version = "0.1.0"
+dependencies = [
+ "eframe",
+ "mydouyin-core",
+ "mydouyin-media",
+ "png",
+]
 
 [[package]]
 name = "mydouyin-web"

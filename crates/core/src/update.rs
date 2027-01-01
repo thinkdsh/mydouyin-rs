@@ -3,7 +3,7 @@ use std::path::Path;
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -96,20 +96,33 @@ pub fn verify_manifest(raw: &[u8], public_key_b64: &str) -> Result<UpdateManifes
         .try_into()
         .map_err(|_| UpdateError::InvalidEnvelope)?;
     let sig = Signature::from_bytes(&sig_arr);
-    key.verify(&payload, &sig)
+    // 严格验签：拒绝弱公钥/小阶分量等非规范签名（ed25519-dalek 3.0 提供 verify_strict）。
+    key.verify_strict(&payload, &sig)
         .map_err(|_| UpdateError::BadSignature)?;
     serde_json::from_slice(&payload).map_err(|_| UpdateError::InvalidPayload)
 }
 
-pub fn built_in_public_key() -> Option<&'static str> {
-    option_env!("MYDOUYIN_UPDATE_PUBKEY")
+/// 归一化构建期公钥：`None`、空串或仅空白一律视为未配置（开发构建）。
+pub fn normalize_public_key(raw: Option<&'static str>) -> Option<&'static str> {
+    raw.map(str::trim).filter(|s| !s.is_empty())
 }
 
-pub fn verify_for_build(raw: &[u8]) -> Result<UpdateManifest, UpdateError> {
-    match built_in_public_key() {
+pub fn built_in_public_key() -> Option<&'static str> {
+    normalize_public_key(option_env!("MYDOUYIN_UPDATE_PUBKEY"))
+}
+
+fn verify_with_builtin_key(
+    raw: &[u8],
+    key: Option<&'static str>,
+) -> Result<UpdateManifest, UpdateError> {
+    match normalize_public_key(key) {
         Some(pubkey) => verify_manifest(raw, pubkey),
         None => Err(UpdateError::NoPublicKey),
     }
+}
+
+pub fn verify_for_build(raw: &[u8]) -> Result<UpdateManifest, UpdateError> {
+    verify_with_builtin_key(raw, option_env!("MYDOUYIN_UPDATE_PUBKEY"))
 }
 
 pub fn sha256_hex(data: &[u8]) -> String {
@@ -232,6 +245,39 @@ mod tests {
             verify_for_build(b"{}"),
             Err(UpdateError::NoPublicKey)
         ));
+    }
+
+    #[test]
+    fn normalize_public_key_treats_blank_as_unset() {
+        assert_eq!(normalize_public_key(None), None);
+        assert_eq!(normalize_public_key(Some("")), None);
+        assert_eq!(normalize_public_key(Some("   \t\n")), None);
+        assert_eq!(normalize_public_key(Some("abc")), Some("abc"));
+        assert_eq!(normalize_public_key(Some("  abc  ")), Some("abc"));
+    }
+
+    #[test]
+    fn empty_builtin_key_returns_no_public_key() {
+        let (sk, vk) = keypair();
+        let raw = sign_manifest(&sample_manifest(), &sk).unwrap();
+        let pk = B64.encode(vk.to_bytes());
+        // 空串/纯空白/未配置（不依赖真实构建环境变量）→ NoPublicKey。
+        assert!(matches!(
+            verify_with_builtin_key(&raw, None),
+            Err(UpdateError::NoPublicKey)
+        ));
+        assert!(matches!(
+            verify_with_builtin_key(&raw, Some("")),
+            Err(UpdateError::NoPublicKey)
+        ));
+        assert!(matches!(
+            verify_with_builtin_key(&raw, Some("  \t\n ")),
+            Err(UpdateError::NoPublicKey)
+        ));
+        // 合法公钥（前后空白被 trim）仍可正常验签。
+        let padded: &'static str = Box::leak(format!("  {pk}  ").into_boxed_str());
+        let parsed = verify_with_builtin_key(&raw, Some(padded)).unwrap();
+        assert_eq!(parsed, sample_manifest());
     }
 
     #[test]

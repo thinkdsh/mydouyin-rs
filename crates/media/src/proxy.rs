@@ -19,6 +19,14 @@ use crate::mf::MediaError;
 
 pub const PROXY_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36";
 
+/// 路由表容量上限：仅当路由数达到上限时淘汰最小 id（最旧）条目。
+const MAX_ROUTES: usize = 256;
+
+/// 错误体/日志展示用上游地址：去掉 query（避免输出签名 CDN URL 的 `sign`/`biz_sign` 等）。
+fn safe_upstream(u: &str) -> &str {
+    u.split('?').next().unwrap_or(u)
+}
+
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 /// 默认上游响应头预检超时（≤5s，保证响应头阶段卡死时能及时回退）。
 const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
@@ -104,7 +112,14 @@ impl MediaProxy {
 
     pub fn local_url(&self, upstreams: Vec<String>, referer: &str) -> String {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        self.routes.lock().unwrap().insert(
+        let mut routes = self.routes.lock().unwrap();
+        // 仅在路由数达到上限（>= 256）时淘汰最小 id（最旧）条目，保证表大小不超过 256。
+        if routes.len() >= MAX_ROUTES {
+            if let Some(oldest) = routes.keys().min().copied() {
+                routes.remove(&oldest);
+            }
+        }
+        routes.insert(
             id,
             Arc::new(ProxyRoute {
                 upstreams,
@@ -230,14 +245,14 @@ fn handle_conn(
             Ok(probe) => {
                 let code = probe.status().as_u16();
                 if code == 403 || code == 410 || code >= 500 {
-                    last_err = format!("{upstream}: http {code}");
+                    last_err = format!("{}: http {code}", safe_upstream(upstream));
                     continue;
                 }
                 // 丢弃预检响应与连接，不读取响应体。
                 drop(probe);
             }
             Err(e) => {
-                last_err = format!("{upstream}: {}", e.without_url());
+                last_err = format!("{}: {}", safe_upstream(upstream), e.without_url());
                 continue;
             }
         }
@@ -245,14 +260,14 @@ fn handle_conn(
         let resp = match build(client).send() {
             Ok(r) => r,
             Err(e) => {
-                last_err = format!("{upstream}: {}", e.without_url());
+                last_err = format!("{}: {}", safe_upstream(upstream), e.without_url());
                 continue;
             }
         };
         let status = resp.status();
         let code = status.as_u16();
         if code == 403 || code == 410 || code >= 500 {
-            last_err = format!("{upstream}: http {code}");
+            last_err = format!("{}: http {code}", safe_upstream(upstream));
             continue;
         }
         let mut head = format!(
@@ -347,6 +362,58 @@ mod tests {
         assert!(seen_lower.contains("referer: https://www.douyin.com/"));
         assert!(seen_lower.contains("user-agent: mozilla/5.0"));
         assert!(seen_lower.contains("range: bytes=0-4"));
+    }
+
+    #[test]
+    fn error_body_redacts_upstream_query() {
+        // 上游返回 403，URL 带签名查询串：502 错误体必须去掉 query，不得泄露 sign/biz_sign 值。
+        let base = spawn_upstream("403 Forbidden", "", b"", None);
+        let upstream = format!("{base}?sign=SECRETSIGN&biz_sign=SECRETBIZ&signature=SECRETSIG");
+        let proxy = MediaProxy::start().unwrap();
+        let url = proxy.local_url(vec![upstream], "https://www.douyin.com/");
+        let client = Client::builder().no_proxy().build().unwrap();
+        let resp = client.get(&url).send().unwrap();
+        assert_eq!(resp.status().as_u16(), 502);
+        let body = resp.text().unwrap();
+        assert!(body.contains("/upstream.mp4: http 403"), "body={body}");
+        assert!(!body.contains('?'), "query must be stripped: {body}");
+        assert!(!body.contains("SECRET"), "signature values leaked: {body}");
+        assert!(!body.contains("sign="), "sign param leaked: {body}");
+        assert_eq!(safe_upstream("https://a/b?x=1"), "https://a/b");
+        assert_eq!(safe_upstream("https://a/b"), "https://a/b");
+    }
+
+    #[test]
+    fn routes_are_capped_and_evict_oldest() {
+        let proxy = MediaProxy::start().unwrap();
+        for _ in 0..MAX_ROUTES {
+            let _ = proxy.local_url(
+                vec!["http://127.0.0.1:9/x".into()],
+                "https://www.douyin.com/",
+            );
+        }
+        assert_eq!(proxy.routes.lock().unwrap().len(), MAX_ROUTES);
+        assert!(proxy.routes.lock().unwrap().contains_key(&1));
+
+        // 达到上限后再插入：淘汰最小 id（1），总数仍为 256。
+        let _ = proxy.local_url(
+            vec!["http://127.0.0.1:9/x".into()],
+            "https://www.douyin.com/",
+        );
+        {
+            let routes = proxy.routes.lock().unwrap();
+            assert_eq!(routes.len(), MAX_ROUTES);
+            assert!(!routes.contains_key(&1), "oldest route must be evicted");
+            assert!(routes.contains_key(&2));
+            assert!(routes.contains_key(&(MAX_ROUTES as u64 + 1)));
+        }
+        // 被淘汰路由的本地地址返回 404。
+        let client = Client::builder().no_proxy().build().unwrap();
+        let resp = client
+            .get(format!("http://{}/m/1", proxy.addr()))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 404);
     }
 
     /// 接受 TCP 连接但永不发送响应头的上游（响应头阶段卡死）。

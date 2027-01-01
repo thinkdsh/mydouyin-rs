@@ -230,3 +230,38 @@ bench: frames=300 dxgi=300 wall_ms=2805.0 avg_frame_ms=9.35 fps=107.0 cpu_one_co
 | `cargo check -p mydouyin-media --all-targets` | exit=0 |
 | `cargo build --release -p mydouyin-media --example bench_decode` | exit=0 |
 | `bench_decode --douyin-url "$url" --frames 300`（1080p，3 轮 + 追加） | exit=0，输出见 8.3 |
+
+## 9. Task 6 收口复测（2027-01-01，HEAD 含 Task 1b–5）
+
+在 `Z:/Project/Rust/mydouyin-rs`、release 构建、同一台机器（i5-1240P，16 逻辑核，Iris Xe）下，用 Task 1 保存的 1080p 档地址（`$TEMP/m1_1080_url.txt`，查询串未打印/未落库）重跑 3 轮：
+
+命令：
+```bash
+export PATH="$HOME/.cargo/bin:$PATH"
+cargo build --release -p mydouyin-media --example bench_decode
+url=$(tr -d '\r\n' < "$TEMP/m1_1080_url.txt")
+./target/release/examples/bench_decode.exe --douyin-url "$url" --frames 300
+```
+
+实测输出（3 轮均 exit=0）：
+```
+--- bench round 1 ---
+decoder: 1924x1080 subtype=NV12 adapter="Intel(R) Iris(R) Xe Graphics"
+bench: frames=300 dxgi=300 wall_ms=3360.7 avg_frame_ms=11.20 fps=89.3 cpu_one_core_pct=68.8 cpu_total_pct=4.30 peak_working_set_mb=188.0 pts=66..10033 logical_cpus=16
+--- bench round 2 ---
+decoder: 1924x1080 subtype=NV12 adapter="Intel(R) Iris(R) Xe Graphics"
+bench: frames=300 dxgi=300 wall_ms=3217.6 avg_frame_ms=10.73 fps=93.2 cpu_one_core_pct=66.5 cpu_total_pct=4.16 peak_working_set_mb=184.1 pts=66..10033 logical_cpus=16
+--- bench round 3 ---
+decoder: 1924x1080 subtype=NV12 adapter="Intel(R) Iris(R) Xe Graphics"
+bench: frames=300 dxgi=300 wall_ms=3487.3 avg_frame_ms=11.62 fps=86.0 cpu_one_core_pct=57.8 cpu_total_pct=3.61 peak_working_set_mb=188.1 pts=66..10033 logical_cpus=16
+```
+
+| 指标 | 阈值 | 3 轮实测 | 是否达标 |
+| --- | --- | --- | --- |
+| `avg_frame_ms` | ≤ 15 ms | 11.20 / 10.73 / 11.62 ms（3/3） | 是 |
+| `cpu_total_pct` | ≤ 6 %（16 逻辑核） | 4.30 / 4.16 / 3.61 %（3/3） | 是 |
+| `peak_working_set_mb` | 参考 ≤ 400 MB | 184.1 / 188.0 / 188.1 MB | 是 |
+
+与 Task 1b 的 11 轮（avg 9.04–12.72 ms，总 CPU 3.24–5.30%）一致，未出现退化。
+
+同轮 1 分钟 soak 冒烟（`m1_soak --minutes 1`）与全量检查结果见 `docs/spikes/m1-report.md` 与 `PERFORMANCE.md`；完整 30 分钟 soak 由 controller 后台长跑（`待执行（controller 长跑）`）。

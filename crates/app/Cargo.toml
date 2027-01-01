@@ -13,3 +13,10 @@ mydouyin-ui = { path = "../ui" }
 mydouyin-api = { path = "../api" }
 mydouyin-media = { path = "../media" }
 mydouyin-web = { path = "../web" }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+] }

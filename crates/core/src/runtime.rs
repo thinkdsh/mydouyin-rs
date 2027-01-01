@@ -863,6 +863,43 @@ fn read_verify_start_guard(
     Ok(())
 }
 
+/// 弹幕拉取资格（纯逻辑，可离线单测）：已登录、无待完成验证、非登录中、
+/// 当前会话不处于 draining。与 `start_read_task` 的前置守卫保持一致，只有可实际
+/// 派发时才允许规划并标记窗口，避免不可派发时窗口被永久记为“已请求”。
+pub fn danmaku_fetch_eligible(
+    has_login: bool,
+    verify_pending: bool,
+    login_busy: bool,
+    draining: bool,
+) -> bool {
+    has_login && !verify_pending && !login_busy && !draining
+}
+
+/// 记录已派发的弹幕窗口：仅当 `start_read_task` 实际受理（`accepted`）时才写入
+/// 已请求集合，被拒/未派发时返回 `false` 且不标记，确保之后可重新规划。
+pub fn record_danmaku_requested(
+    accepted: bool,
+    requested: &mut HashSet<i64>,
+    from_ms: i64,
+) -> bool {
+    if !accepted {
+        return false;
+    }
+    requested.insert(from_ms)
+}
+
+/// 清除指定视频（当前视频）的已请求窗口记录，返回是否确有记录被清除；
+/// 用于登录完成/验证结束后让此前被跳过或失败的窗口可回填。
+pub fn reset_danmaku_requested(
+    requested: &mut HashMap<String, HashSet<i64>>,
+    video_id: &str,
+) -> bool {
+    if video_id.is_empty() {
+        return false;
+    }
+    requested.remove(video_id).is_some()
+}
+
 /// 读取验证后重试成功才延长页内读取窗口（仅 `verified && result.is_ok()`）。
 fn read_done_extends_window(verified: bool, result_ok: bool) -> bool {
     verified && result_ok
@@ -2479,24 +2516,27 @@ impl CoreState {
     /// - 结果经 `InternalEvent::ReadDone` 回到 core：校验 session/generation 后才写入
     ///   `read_results` 队列并发出 `CoreEvent::ReadData { purpose, result }`（过期结果以
     ///   取消错误结束，不交付旧账号数据）。
+    ///
+    /// 返回值：是否实际派发了后台读取任务（被前置守卫拒绝或线程启动失败时为 `false`，
+    /// 此时结果已按 `purpose` 以错误收尾；弹幕拉取据此只在实际派发时标记已请求窗口）。
     #[allow(dead_code)]
-    pub fn start_read_task(&mut self, path: String, query: String, purpose: ReadPurpose) {
+    pub fn start_read_task(&mut self, path: String, query: String, purpose: ReadPurpose) -> bool {
         let session = self.accounts.current.clone();
         if session.is_empty() || self.accounts.index_of(&session).is_none() {
             self.push_read_result(purpose, Err(MSG_WRITE_NEED_LOGIN.to_string()));
-            return;
+            return false;
         }
         if self.pending_verify.is_some() {
             self.push_read_result(purpose, Err(MSG_VERIFY_BUSY.to_string()));
-            return;
+            return false;
         }
         if self.login_busy {
             self.push_read_result(purpose, Err(MSG_WRITE_LOGIN_BUSY.to_string()));
-            return;
+            return false;
         }
         if self.session_draining(&session) {
             self.push_read_result(purpose, Err(MSG_PAGE_DRAINING.to_string()));
-            return;
+            return false;
         }
         let on_page = self.page_read_window_open(Instant::now());
         let generation = self.account_generation;
@@ -2680,7 +2720,9 @@ impl CoreState {
             });
         if spawned.is_err() {
             self.push_read_result(purpose, Err("读取线程启动失败，请稍后重试".to_string()));
+            return false;
         }
+        true
     }
 
     /// 统一写入口（Task 5/7/8 的点赞/收藏/关注/评论/弹幕均经此提交）：
@@ -3039,6 +3081,7 @@ impl CoreState {
             if is_publish {
                 self.finish_publish_state(Some(MSG_ACCOUNT_SWITCHED.to_string()));
             }
+            self.maybe_fetch_danmaku();
             return;
         }
         self.sync_session_cookies_async(session);
@@ -3063,6 +3106,8 @@ impl CoreState {
         if let Some(err) = transition.error {
             let _ = self.evt_tx.send(CoreEvent::Error(err));
         }
+        // 验证槽已释放：补拉验证期间被跳过（未标记）的弹幕窗口。
+        self.maybe_fetch_danmaku();
     }
 
     fn handle_read_verify_start(
@@ -3130,6 +3175,8 @@ impl CoreState {
             active: false,
             message: Some(MSG_VERIFY_INCOMPLETE.to_string()),
         });
+        // 验证槽已释放：补拉验证期间被跳过（未标记）的弹幕窗口。
+        self.maybe_fetch_danmaku();
     }
 
     /// 读取验证挂起过期清理（读取线程异常未发送 finished 时释放验证槽）。
@@ -3148,6 +3195,8 @@ impl CoreState {
             active: false,
             message: Some(MSG_VERIFY_TIMEOUT.to_string()),
         });
+        // 验证槽已释放：补拉验证期间被跳过（未标记）的弹幕窗口。
+        self.maybe_fetch_danmaku();
     }
 
     fn handle_read_verify_finished(
@@ -3190,6 +3239,14 @@ impl CoreState {
                 active: false,
                 message: Some(message.unwrap_or_else(|| MSG_VERIFY_INCOMPLETE.to_string())),
             });
+        }
+        if ok {
+            // 验证窗口已正常关闭：清除当前视频已请求窗口记录并按当前进度回填，
+            // 使验证期间失败/被跳过的窗口可重新拉取。
+            self.resume_danmaku_after_auth();
+        } else {
+            // 验证未完成：不重置已请求记录（避免立即再次弹出验证），仅补拉未标记窗口。
+            self.maybe_fetch_danmaku();
         }
     }
 
@@ -3736,10 +3793,59 @@ impl CoreState {
         });
     }
 
+    /// 当前是否具备弹幕读取资格（已登录/无待完成验证/非登录中/会话未 draining）。
+    fn danmaku_can_fetch(&self) -> bool {
+        let session = &self.accounts.current;
+        if session.is_empty() || self.accounts.index_of(session).is_none() {
+            return false;
+        }
+        danmaku_fetch_eligible(
+            self.has_login(),
+            self.pending_verify.is_some(),
+            self.login_busy,
+            self.session_draining(session),
+        )
+    }
+
+    /// 清除当前视频的已请求窗口记录（登录完成/验证结束后让此前被跳过或失败的窗口可回填）。
+    fn reset_current_danmaku_requests(&mut self) {
+        let video_id = self.danmaku_video_id.clone();
+        reset_danmaku_requested(&mut self.danmaku_requested, &video_id);
+    }
+
+    /// 登录完成/验证（成功）结束后回填当前视频弹幕：清除已请求窗口记录并按当前进度
+    /// 重新规划拉取（当前无播放/暂不可派发时 `maybe_fetch_danmaku` 自然跳过）。
+    fn resume_danmaku_after_auth(&mut self) {
+        self.reset_current_danmaku_requests();
+        self.maybe_fetch_danmaku();
+    }
+
+    /// `VideoStarted` 之后重发当前视频已缓存的弹幕快照：UI 收到 `VideoStarted` 会清空
+    /// 叠加层，同视频重播/失败重试时（缓存与已请求记录仍在）据此立即恢复显示。
+    fn rebroadcast_cached_danmaku(&mut self) {
+        if !self.settings.danmaku_enabled {
+            return;
+        }
+        let video_id = self.danmaku_video_id.clone();
+        if video_id.is_empty() {
+            return;
+        }
+        let Some(items) = self.danmaku_cache.get(&video_id) else {
+            return;
+        };
+        if items.is_empty() {
+            return;
+        }
+        let items = items.clone();
+        let _ = self.evt_tx.send(CoreEvent::Danmaku { video_id, items });
+    }
+
     /// 按当前进度规划并启动弹幕窗口后台拉取（复用 Task 4/6 读取兜底任务；不阻塞 core）。
     ///
-    /// 仅在弹幕开启且当前视频已开始后生效；窗口起点在发起请求时即记录，失败/验证中
-    /// 不会在每次进度事件重复触发（避免后台拉取失败刷请求/弹窗）。
+    /// 仅在弹幕开启、当前视频已向 UI 发出 `VideoStarted` 且具备读取资格
+    /// （[`danmaku_fetch_eligible`]）时生效：未登录/待验证/登录中/draining 时不规划、
+    /// 不标记窗口（后续登录完成或验证结束后可回填）；窗口起点只在 `start_read_task`
+    /// 实际受理时记录，失败/验证中不会在每次进度事件重复触发（避免刷请求/弹窗）。
     fn maybe_fetch_danmaku(&mut self) {
         if !self.settings.danmaku_enabled {
             return;
@@ -3747,8 +3853,15 @@ impl CoreState {
         let Some(cur) = self.current.as_ref() else {
             return;
         };
+        // VideoStarted 尚未发出时拉取结果可能先于 UI 建立当前视频元数据而被丢弃。
+        if !cur.video_started_sent {
+            return;
+        }
         let video_id = cur.item.id.clone();
         if video_id.trim().is_empty() || video_id != self.danmaku_video_id {
+            return;
+        }
+        if !self.danmaku_can_fetch() {
             return;
         }
         let position_ms = cur.last_position_ms;
@@ -3758,11 +3871,7 @@ impl CoreState {
             danmaku_fetch_plan(true, &video_id, position_ms, duration_ms, requested)
         };
         for (from, to) in plan {
-            self.danmaku_requested
-                .entry(video_id.clone())
-                .or_default()
-                .insert(from);
-            self.start_read_task(
+            let accepted = self.start_read_task(
                 DANMAKU_PATH.to_string(),
                 danmaku_query(&video_id, duration_ms, from, to),
                 ReadPurpose::Danmaku {
@@ -3771,6 +3880,8 @@ impl CoreState {
                     to_ms: to,
                 },
             );
+            let requested = self.danmaku_requested.entry(video_id.clone()).or_default();
+            record_danmaku_requested(accepted, requested, from);
         }
     }
 
@@ -4258,6 +4369,8 @@ impl CoreState {
                 self.emit_accounts();
                 self.set_login_state(false, Some(LOGIN_SUCCESS_MESSAGE.to_string()));
                 self.cmd_reload_feed();
+                // 登录完成：清除当前视频已请求弹幕窗口记录，让此前未登录错过的窗口可回填。
+                self.resume_danmaku_after_auth();
             }
             Err(e) => {
                 self.set_login_state(false, Some(format!("保存账号失败: {e}")));
@@ -5064,6 +5177,7 @@ impl CoreState {
         self.retry_context = None;
         let _ = self.evt_tx.send(started);
         let _ = self.evt_tx.send(CoreEvent::Frame(first_frame));
+        self.rebroadcast_cached_danmaku();
         self.maybe_fetch_danmaku();
         self.emit_playback_state();
         if log_switch {
@@ -5134,6 +5248,8 @@ impl CoreState {
                 switch_log = Some((cmd_at.elapsed(), since_player));
             }
             let _ = self.evt_tx.send(ev);
+            // 同视频重播/重试：UI 已按 VideoStarted 清空叠加层，重发已缓存弹幕快照。
+            self.rebroadcast_cached_danmaku();
             // VideoStarted 之后（且弹幕开启时）按当前进度拉取当前/下一 32s 窗口。
             self.maybe_fetch_danmaku();
         }
@@ -7138,6 +7254,54 @@ mod tests {
         // 重新开启（清空 requested 后）会重新拉取当前窗口。
         let cleared = HashSet::new();
         assert_eq!(danmaku_fetch_plan(true, "v1", 0, 64_000, &cleared).len(), 2);
+    }
+
+    #[test]
+    fn danmaku_fetch_eligibility_and_requested_set_backfill() {
+        // 资格：仅已登录 + 无待验证 + 非登录中 + 未 draining 才可规划并标记窗口。
+        assert!(danmaku_fetch_eligible(true, false, false, false));
+        for (login, verify, busy, draining) in [
+            (false, false, false, false),
+            (true, true, false, false),
+            (true, false, true, false),
+            (true, false, false, true),
+        ] {
+            assert!(
+                !danmaku_fetch_eligible(login, verify, busy, draining),
+                "login={login} verify={verify} busy={busy} draining={draining}"
+            );
+        }
+
+        // 未受理（被拒/未派发）不标记窗口：之后仍可重新规划。
+        let mut requested = HashSet::new();
+        assert!(!record_danmaku_requested(false, &mut requested, 0));
+        assert!(requested.is_empty());
+        assert_eq!(
+            danmaku_fetch_plan(true, "v1", 1_000, 64_000, &requested),
+            vec![(0, 32_000), (32_000, 64_000)]
+        );
+        // 受理后记录，避免重复规划；重复记录返回 false。
+        assert!(record_danmaku_requested(true, &mut requested, 0));
+        assert!(!record_danmaku_requested(true, &mut requested, 0));
+        assert_eq!(
+            danmaku_fetch_plan(true, "v1", 1_000, 64_000, &requested),
+            vec![(32_000, 64_000)]
+        );
+
+        // 登录完成/验证结束后只清理当前视频的请求记录（其它视频保留），
+        // 使错过的窗口可重新进入规划。
+        let mut map: HashMap<String, HashSet<i64>> = HashMap::new();
+        map.insert("v1".into(), requested);
+        map.insert("v2".into(), HashSet::from([0i64]));
+        assert!(reset_danmaku_requested(&mut map, "v1"));
+        assert!(!reset_danmaku_requested(&mut map, "v1"));
+        assert!(!reset_danmaku_requested(&mut map, ""));
+        assert!(map.contains_key("v2"));
+        let current = map.get("v1").cloned().unwrap_or_default();
+        assert_eq!(
+            danmaku_fetch_plan(true, "v1", 1_000, 64_000, &current),
+            vec![(0, 32_000), (32_000, 64_000)]
+        );
     }
 
     #[test]

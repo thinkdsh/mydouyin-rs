@@ -357,12 +357,13 @@ impl MydouyinApp {
                 if self.verify_active {
                     return;
                 }
-                if self.fullscreen {
+                // 弹幕输入框优先于全屏：关闭输入框不连带退出全屏（避免一次 Esc 关两件事）。
+                if self.danmaku.composer_open {
+                    self.danmaku.close_composer();
+                } else if self.fullscreen {
                     self.set_fullscreen(ctx, false);
                 } else if self.show_import_dialog {
                     self.show_import_dialog = false;
-                } else if self.danmaku.composer_open {
-                    self.danmaku.close_composer();
                 } else if self.show_settings || self.show_history || self.show_account_panel {
                     self.show_settings = false;
                     self.show_history = false;

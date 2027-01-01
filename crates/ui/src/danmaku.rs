@@ -46,8 +46,10 @@ fn fade_alpha(age_ms: i64, window_ms: i64) -> f32 {
 
 /// 计算当前应显示的弹幕及其位置（纯布局，可离线单测）：
 /// - 仅取 `position_ms - window_ms < at_ms <= position_ms` 的条目（存活 `window_ms`）；
-/// - 按 `(at_ms, 原下标)` 排序后按“轨道最后占用毫秒 + 间隔”分配到 `lanes` 条轨道，
-///   优先选择最靠前的空闲轨道；全部占用时选择最早空闲的轨道；
+/// - **稳定轨道规则（与 `position_ms` 无关）**：轨道按全部 `items`（按 `(at_ms, 原下标)`
+///   升序，即缓存顺序）一次性贪心分配——优先选择最靠前的空闲轨道，全部占用时选择最早
+///   空闲的轨道；同轨道再次占用需间隔 `window_ms / 4`；随后再按当前进度过滤存活项，
+///   因此单条弹幕的 `lane` 在整段存活期内恒定（不会因更早的弹幕过期/新弹幕进入而跳轨）；
 /// - 进入时间比例 `t = (position_ms - at_ms) / window_ms`（0→1 从右向左），
 ///   `x = 1.0 - t`（全整数千分比计算后转 f32）；
 /// - `alpha` 在存活末尾 20% 淡出；
@@ -63,22 +65,16 @@ pub fn place_danmaku(
     if items.is_empty() || window_ms <= 0 || lanes == 0 {
         return Vec::new();
     }
-    let mut active: Vec<usize> = items
-        .iter()
-        .enumerate()
-        .filter(|(_, d)| {
-            let age = position_ms - d.at_ms;
-            age >= 0 && age < window_ms
-        })
-        .map(|(i, _)| i)
-        .collect();
-    active.sort_by_key(|&i| (items[i].at_ms, i));
+    // 先按全部条目（缓存顺序）排序并分配轨道，再过滤存活项：轨道只取决于弹幕本身
+    // 与全局顺序，不随播放位置推进而改变。
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    order.sort_by_key(|&i| (items[i].at_ms, i));
 
     // 同轨道相邻弹幕的最小起始间隔：存活时长的 1/4（同速移动下保持约 1/4 屏间距）。
     let gap_ms = (window_ms / 4).max(1);
     let mut lane_free: Vec<i64> = vec![i64::MIN; lanes];
-    let mut out = Vec::with_capacity(active.len());
-    for idx in active {
+    let mut out = Vec::new();
+    for idx in order {
         let at_ms = items[idx].at_ms;
         let mut lane = 0usize;
         let mut found = false;
@@ -99,7 +95,10 @@ pub fn place_danmaku(
         }
         lane_free[lane] = at_ms.saturating_add(gap_ms);
 
-        let age = (position_ms - at_ms).clamp(0, window_ms);
+        let age = position_ms - at_ms;
+        if !(0..window_ms).contains(&age) {
+            continue;
+        }
         let t_permille = (age * 1000) / window_ms;
         let x = 1.0 - t_permille as f32 / 1000.0;
         let alpha = fade_alpha(age, window_ms);
@@ -424,6 +423,63 @@ mod tests {
         assert!(placed.iter().all(|(_, s)| s.lane == 0));
         // lane 下标始终在范围内。
         assert!(placed.iter().all(|(_, s)| s.lane < 1));
+    }
+
+    #[test]
+    fn place_keeps_lanes_stable_as_position_advances_and_earlier_items_expire() {
+        // 两条相邻弹幕：at_ms=0 → lane0，at_ms=100（间隔 < gap 1500）→ lane1。
+        let items = vec![dm(0, "旧"), dm(100, "新")];
+        let lanes_of = |placed: &[(usize, DanmakuSprite)]| {
+            placed.iter().map(|(i, s)| (*i, s.lane)).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            lanes_of(&place_danmaku(&items, 100, 6_000, 2)),
+            vec![(0, 0), (1, 1)]
+        );
+        // 位置推进但两条都存活：轨道不变。
+        assert_eq!(
+            lanes_of(&place_danmaku(&items, 3_000, 6_000, 2)),
+            vec![(0, 0), (1, 1)]
+        );
+        // 较早的 at_ms=0 过期后，存活项 at_ms=100 仍保持 lane1（不跳到 lane0）。
+        let after_expiry = place_danmaku(&items, 6_000, 6_000, 2);
+        assert_eq!(after_expiry.len(), 1);
+        assert_eq!(after_expiry[0].0, 1);
+        assert_eq!(after_expiry[0].1.lane, 1);
+
+        // 已过期条目在轨道分配中仍保持其占用：at_ms=0 占 lane0 至 1500ms，
+        // 故 at_ms=1000 落到 lane1；位置 6500 时 at_ms=0 已过期、at_ms=1000 仍为 lane1。
+        let more = vec![dm(0, "a"), dm(1_000, "b")];
+        let placed = place_danmaku(&more, 6_500, 6_000, 2);
+        assert_eq!(placed.len(), 1);
+        assert_eq!(placed[0].0, 1);
+        assert_eq!(placed[0].1.lane, 1);
+
+        // 三条两轨（0,100,200 → lane 0,1,0）：跨过过期边界后剩余项的轨道与之前一致。
+        let three = vec![dm(0, "a"), dm(100, "b"), dm(200, "c")];
+        assert_eq!(
+            lanes_of(&place_danmaku(&three, 300, 6_000, 2)),
+            vec![(0, 0), (1, 1), (2, 0)]
+        );
+        assert_eq!(
+            lanes_of(&place_danmaku(&three, 6_100, 6_000, 2)),
+            vec![(2, 0)]
+        );
+        // 同一时刻、位置推进不影响轨道：在任意位置，同一 item 的 lane 只由全局缓存决定。
+        let mut prev: Option<Vec<(usize, usize)>> = None;
+        for pos in [200, 500, 1_500, 3_000, 5_999, 6_000, 6_100, 6_299] {
+            let placed = place_danmaku(&three, pos, 6_000, 2);
+            let lanes = lanes_of(&placed);
+            if let Some(prev) = &prev {
+                // 与前一个位置共同存活的条目 lane 必须一致。
+                for (idx, lane) in &lanes {
+                    if let Some((_, prev_lane)) = prev.iter().find(|(i, _)| i == idx) {
+                        assert_eq!(prev_lane, lane, "item {idx} at pos {pos}");
+                    }
+                }
+            }
+            prev = Some(lanes);
+        }
     }
 
     #[test]

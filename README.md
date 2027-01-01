@@ -5,11 +5,13 @@ Rust 原生抖音 Windows 桌面客户端（Windows 优先、仅抖音单平台�
 - **技术路线**：egui/eframe + wgpu 原生 UI；Windows Media Foundation / D3D11 硬件解码；WebView2 仅用于登录与写操作签名页；不使用 FFmpeg / Electron / Tauri Web UI。
 - **数据获取**：直接调用抖音 Web API（`a_bogus` 签名），点赞、收藏、关注、评论等写操作在 WebView2 页面内由抖音官方安全脚本签名后发出。
 - **发布更新**：自研签名更新通道（Ed25519 签名清单 + SHA-256 + 可选增量补丁），GitHub Releases 与 Cloudflare R2 双源。
-- **当前状态**：需求确认与项目骨架阶段，功能尚未实现。
+- **当前状态**：M0 基础设施已验证（`a_bogus` 对拍、匿名推荐流读取、Media Foundation 硬解 1080p + WASAPI 音频、WebView2 登录与 DPAPI 存储、Ed25519 更新清单验签原型），详细证据见 `docs/spikes/m0-report.md`。
 
 ## 文档
 
 - [需求文档（PRD）](docs/requirements.md)
+- [M0 验收报告](docs/spikes/m0-report.md)
+- [HTTP Profile Spike](docs/spikes/http-profile.md)
 
 ## 工程结构
 
@@ -27,4 +29,4 @@ crates/
 
 - Windows 10 19045+ 或 Windows 11 x64
 - Microsoft Edge WebView2 Runtime（Windows 11 自带；Windows 10 需安装 Evergreen Runtime）
-- 构建需要 Rust stable（MSVC 工具链）；当前骨架尚未在本机编译验证
+- 构建需要 Rust stable（MSVC 工具链）；已在 Windows x64 MSVC 本机验证构建与测试（见 `docs/spikes/m0-report.md`）

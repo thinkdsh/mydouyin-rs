@@ -104,6 +104,10 @@ pub struct MfDecoder {
 
 impl MfDecoder {
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_url(&path.to_string_lossy())
+    }
+
+    pub fn open_url(location: &str) -> Result<Self> {
         init_mf()?;
         unsafe {
             // 1. D3D11 硬件设备（视频解码支持）
@@ -151,7 +155,7 @@ impl MfDecoder {
             attrs.SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, &manager)?;
             attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
 
-            let url = HSTRING::from(path.as_os_str());
+            let url = HSTRING::from(location);
             let reader = MFCreateSourceReaderFromURL(&url, &attrs)?;
 
             // 只选视频流

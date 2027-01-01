@@ -2,7 +2,9 @@
 //!
 //! 用法：
 //!   cargo run -p mydouyin-media --example mf_egui_spike -- <video.mp4> --decode-only [N]
+//!   cargo run -p mydouyin-media --example mf_egui_spike -- --douyin-url <cdn url> --decode-only [N]
 //!   cargo run -p mydouyin-media --example mf_egui_spike -- <video.mp4> --shot out.png
+//!   cargo run -p mydouyin-media --example mf_egui_spike -- --douyin-url <cdn url> [--no-audio]
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,7 +13,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
+use mydouyin_media::audio::PcmAudioDecoder;
 use mydouyin_media::mf::{MfDecoder, VideoFrame, VideoInfo};
+use mydouyin_media::proxy::MediaProxy;
+
+const DOUYIN_REFERER: &str = "https://www.douyin.com/";
 
 enum Msg {
     Info(VideoInfo),
@@ -22,15 +28,13 @@ enum Msg {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if args.len() < 2 {
-        eprintln!("usage: mf_egui_spike <video> [--decode-only [N]] [--shot out.png]");
-        std::process::exit(2);
-    }
-    let video = PathBuf::from(&args[1]);
-    let decode_only = args.iter().any(|a| a == "--decode-only");
+    let mut video: Option<PathBuf> = None;
+    let mut douyin_url: Option<String> = None;
+    let mut decode_only = false;
+    let mut no_audio = false;
     let mut max_frames: Option<u32> = None;
     let mut shot: Option<PathBuf> = None;
-    let mut i = 2;
+    let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
             "--shot" => {
@@ -38,35 +42,76 @@ fn main() {
                 shot = args.get(i).map(PathBuf::from);
             }
             "--decode-only" => {
+                decode_only = true;
                 if let Some(n) = args.get(i + 1).and_then(|s| s.parse::<u32>().ok()) {
                     max_frames = Some(n);
                     i += 1;
                 }
             }
+            "--douyin-url" => {
+                i += 1;
+                match args.get(i) {
+                    Some(url) => douyin_url = Some(url.clone()),
+                    None => {
+                        eprintln!("--douyin-url requires a URL");
+                        std::process::exit(2);
+                    }
+                }
+            }
+            "--no-audio" => {
+                no_audio = true;
+            }
+            other if video.is_none() && !other.starts_with("--") => {
+                video = Some(PathBuf::from(other));
+            }
             _ => {}
         }
         i += 1;
     }
+    if video.is_none() && douyin_url.is_none() {
+        eprintln!(
+            "usage: mf_egui_spike [<video>] [--douyin-url <url>] [--decode-only [N]] [--shot out.png] [--no-audio]"
+        );
+        std::process::exit(2);
+    }
 
     if decode_only {
-        if let Err(e) = run_decode_only(&video, max_frames) {
+        if let Err(e) = run_decode_only(video, douyin_url, no_audio, max_frames) {
             eprintln!("FAILED: {e}");
             std::process::exit(1);
         }
         return;
     }
 
-    if let Err(e) = run_gui(video, shot) {
+    if let Err(e) = run_gui(video, douyin_url, no_audio, shot) {
         eprintln!("GUI FAILED: {e}");
         std::process::exit(1);
     }
 }
 
+/// 解析播放源：`--douyin-url` 时启动本地回环代理，返回 (待保活的代理, 解码地址)。
+fn resolve_location(
+    video: Option<PathBuf>,
+    douyin_url: Option<String>,
+) -> Result<(Option<MediaProxy>, String), Box<dyn std::error::Error>> {
+    if let Some(upstream) = douyin_url {
+        let proxy = MediaProxy::start().map_err(|e| e.to_string())?;
+        let local = proxy.local_url(vec![upstream], DOUYIN_REFERER);
+        Ok((Some(proxy), local))
+    } else {
+        let video = video.ok_or("missing video path")?;
+        Ok((None, video.to_string_lossy().into_owned()))
+    }
+}
+
 fn run_decode_only(
-    video: &PathBuf,
+    video: Option<PathBuf>,
+    douyin_url: Option<String>,
+    no_audio: bool,
     max_frames: Option<u32>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut dec = MfDecoder::open(video)?;
+    let (_proxy, location) = resolve_location(video, douyin_url)?;
+    let mut dec = MfDecoder::open_url(&location)?;
     {
         let info = dec.info();
         println!(
@@ -74,6 +119,19 @@ fn run_decode_only(
             info.width, info.height, info.output_subtype, info.adapter_name
         );
     }
+
+    let mut audio_stop: Option<Arc<AtomicBool>> = None;
+    if no_audio {
+        println!("audio: disabled (--no-audio)");
+    } else {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let audio_url = location.clone();
+        std::thread::spawn(move || mydouyin_media::audio::run_audio_loop(audio_url, stop_bg));
+        audio_stop = Some(stop);
+        println!("audio thread started");
+    }
+
     let mut frames = 0u32;
     let mut dxgi_frames = 0u32;
     let mut first_pts = None;
@@ -113,6 +171,34 @@ fn run_decode_only(
     if info.hardware && dxgi_frames == 0 {
         return Err("DXGI device manager active but samples were not DXGI surfaces".into());
     }
+
+    if !no_audio {
+        // 统计音频 PCM 包（音频线程同时负责 WASAPI 输出）。
+        match PcmAudioDecoder::open(&location) {
+            Ok(mut adec) => {
+                let mut packets = 0usize;
+                let mut bytes = 0usize;
+                loop {
+                    match adec.read_pcm() {
+                        Ok(Some(pcm)) => {
+                            packets += 1;
+                            bytes += pcm.len();
+                        }
+                        Ok(None) => break,
+                        Err(e) => {
+                            eprintln!("audio: pcm read stopped: {e}");
+                            break;
+                        }
+                    }
+                }
+                println!("audio: pcm bytes={bytes} packets={packets}");
+            }
+            Err(e) => println!("audio: pcm decoder unavailable: {e}"),
+        }
+        if let Some(stop) = audio_stop {
+            stop.store(true, Ordering::Relaxed);
+        }
+    }
     Ok(())
 }
 
@@ -138,11 +224,11 @@ fn frame_stats(f: &VideoFrame) -> (f32, f32) {
     (sum / n as f32, non_black as f32 / n as f32)
 }
 
-fn spawn_decoder(video: PathBuf) -> (Receiver<Msg>, SyncSender<Msg>) {
+fn spawn_decoder(location: String) -> (Receiver<Msg>, SyncSender<Msg>) {
     let (tx, rx) = mpsc::sync_channel::<Msg>(8);
     let txc = tx.clone();
     std::thread::spawn(move || {
-        let mut dec = match MfDecoder::open(&video) {
+        let mut dec = match MfDecoder::open_url(&location) {
             Ok(d) => d,
             Err(e) => {
                 let _ = tx.send(Msg::Err(format!("open failed: {e}")));
@@ -183,7 +269,13 @@ fn spawn_decoder(video: PathBuf) -> (Receiver<Msg>, SyncSender<Msg>) {
     (rx, txc)
 }
 
-fn run_gui(video: PathBuf, shot: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
+fn run_gui(
+    video: Option<PathBuf>,
+    douyin_url: Option<String>,
+    no_audio: bool,
+    shot: Option<PathBuf>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (proxy, location) = resolve_location(video, douyin_url)?;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([960.0, 540.0])
@@ -194,7 +286,7 @@ fn run_gui(video: PathBuf, shot: Option<PathBuf>) -> Result<(), Box<dyn std::err
     eframe::run_native(
         "mydouyin-rs MF spike",
         options,
-        Box::new(move |_cc| Ok(Box::new(SpikeApp::new(video, shot)))),
+        Box::new(move |_cc| Ok(Box::new(SpikeApp::new(location, no_audio, shot, proxy)))),
     )?;
     Ok(())
 }
@@ -212,11 +304,28 @@ struct SpikeApp {
     shot_requested: bool,
     shot_done: Arc<AtomicBool>,
     first_frame_at: Option<Instant>,
+    audio_stop: Arc<AtomicBool>,
+    /// 代理需存活至窗口关闭；窗口关闭时随 app drop 释放。
+    _proxy: Option<MediaProxy>,
 }
 
 impl SpikeApp {
-    fn new(video: PathBuf, shot: Option<PathBuf>) -> Self {
-        let (rx, tx) = spawn_decoder(video);
+    fn new(
+        location: String,
+        no_audio: bool,
+        shot: Option<PathBuf>,
+        proxy: Option<MediaProxy>,
+    ) -> Self {
+        let (rx, tx) = spawn_decoder(location.clone());
+        let audio_stop = Arc::new(AtomicBool::new(false));
+        if no_audio {
+            println!("audio: disabled (--no-audio)");
+        } else {
+            let stop_bg = audio_stop.clone();
+            let audio_url = location;
+            std::thread::spawn(move || mydouyin_media::audio::run_audio_loop(audio_url, stop_bg));
+            println!("audio thread started");
+        }
         Self {
             rx,
             tx,
@@ -230,7 +339,15 @@ impl SpikeApp {
             shot_requested: false,
             shot_done: Arc::new(AtomicBool::new(false)),
             first_frame_at: None,
+            audio_stop,
+            _proxy: proxy,
         }
+    }
+}
+
+impl Drop for SpikeApp {
+    fn drop(&mut self) {
+        self.audio_stop.store(true, Ordering::Relaxed);
     }
 }
 

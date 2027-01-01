@@ -4,6 +4,9 @@
 //! （附加 Referer/UA、HLS 改写、主备 CDN 预检与容灾、直播流）。
 
 #[cfg(windows)]
+pub mod audio;
+
+#[cfg(windows)]
 pub mod mf;
 
 pub mod proxy;

@@ -53,6 +53,9 @@ impl MediaProxy {
             while !stop_bg.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _)) => {
+                        // Windows 上 accept 出的 socket 会继承监听 socket 的非阻塞模式，
+                        // 必须显式切回阻塞，否则回环写入会以 WSAEWOULDBLOCK 中断大文件传输。
+                        let _ = stream.set_nonblocking(false);
                         let routes = routes_bg.clone();
                         let client = client.clone();
                         thread::spawn(move || {

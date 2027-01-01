@@ -9,4 +9,6 @@ pub mod audio;
 #[cfg(windows)]
 pub mod mf;
 
+pub mod perf;
+
 pub mod proxy;

@@ -1,0 +1,137 @@
+# M1 性能基准与渲染路径决策门（Task 1 / R1）
+
+- 日期：2027-01-01（本地时间约 19:00–19:30）
+- 范围：测量当前“MF 硬解 → DXGI 表面 → staging 回读 → CPU NV12→RGBA 标量转换”链路的 1080p 性能，并按判定规则给出 `keep-rgba` / `needs-optimization` 结论。本任务只测量与决策门，不做渲染/转换优化。
+- 约束：本地回环代理仅 127.0.0.1；未启动音频线程（基准只测视频解码 + 转换）；日志不打印 Cookie / session / token 值，PLAY_URL 查询串（含 `sign` 等）已省略，未输出任何完整签名 URL。
+
+## 1. 机器与环境
+
+| 项 | 值 |
+| --- | --- |
+| CPU | 12th Gen Intel(R) Core(TM) i5-1240P（12 核 16 逻辑处理器） |
+| 内存 | 15.7 GB |
+| GPU | Intel(R) Iris(R) Xe Graphics（驱动 32.0.101.6874），另有 Todesk / GameViewer / AskLink 虚拟显示适配器 |
+| OS | Windows x64，`Microsoft Windows NT 10.0.26300.0`（注册表 ProductName 为 Windows 10 Pro，构建号 26300 属 Windows 11 24H2/25H2 段） |
+| 工具链 | `rustc 1.101.0 (4fe83d837 2026-12-22)` / `cargo 1.101.0 (6b5fa4792 2026-12-16)`，MSVC x64，release 构建 |
+| 网络 | 本机直连真实抖音网络，`HttpProfile::RustlsH2`（`feed_probe` 默认档） |
+
+## 2. 被测代码与指标口径
+
+- 解码器：`mydouyin_media::mf::MfDecoder`（D3D11 设备开启 `VIDEO_SUPPORT` + `IMFDXGIDeviceManager` → `IMFSourceReader` 硬解 → DXGI 表面 → staging 纹理 `CopySubresourceRegion` + `Map` 回读 → CPU NV12→RGBA 8bit 标量转换，输出 `Vec<u8>` RGBA 4 字节/像素）。本机 Intel Xe 驱动只接受 `MFVideoFormat_NV12` 输出（`subtype=NV12`），因此每帧都走 NV12→RGBA 转换。
+- 基准示例：`crates/media/examples/bench_decode.rs`，CLI：`bench_decode (--douyin-url <PLAY_URL> | <local.mp4>) [--frames N]`，默认 `N=300`；只测视频解码 + 转换，不启动音频线程（`--no-audio` 为兼容参数、空操作）。
+- 传输：`--douyin-url` 时经 `MediaProxy`（`127.0.0.1` 随机端口，注入 Referer/UA）回环取流；代理下载线程与解码在同一进程内，因此 `cpu_total_pct` / `peak_working_set_mb` 含代理转发与缓冲开销（真实 App 亦如此）。
+- `cpu_total_percent(cpu_time, wall, logical_cpus)` 纯函数位于 `crates/media/src/perf.rs`（由 `lib.rs` 导出），单测 `perf::tests::cpu_percent_scales_by_logical_cpus` 随 `cargo test -p mydouyin-media` 执行；示例调用该函数。
+- 判定阈值（本任务规则）：`cpu_total_pct ≤ 6%` **且** `avg_frame_ms ≤ 15ms` → `keep-rgba`；否则 `needs-optimization`。
+
+## 3. 命令
+
+```bash
+export PATH="$HOME/.cargo/bin:$PATH"
+cd Z:/Project/Rust/mydouyin-rs
+
+cargo test -p mydouyin-media
+cargo check -p mydouyin-media --all-targets
+cargo build --release -p mydouyin-media --example bench_decode
+
+# 真实播放地址：推荐流第一条
+url=$(cargo run -q -p mydouyin-api --example feed_probe -- --profile rustls-h2 --print-url | grep '^PLAY_URL=' | head -1 | cut -d= -f2-)
+./target/release/examples/bench_decode.exe --douyin-url "$url" --frames 300
+```
+
+条目说明（如实记录）：
+
+- 本轮 12+ 次 `feed_probe` 取到的推荐条目，其默认 `play_addr` 均为 540p 级（`1024x576`、`922x576`、`768x576` 等，对应 `normal_540_0`/`low_540_0` 等 540 档），因此默认 `PLAY_URL` 解码高度为 576，不满足 1080p 档要求。
+- 为取到真实的 1080p 流，从同一 feed 响应的第一条/第二条视频的 `video.bit_rate` 中选择了 `normal_1080_0`（`1920x1080`）档，并使用该档 `play_addr.url_list` 中的 `https://www.douyin.com/aweme/v1/play/?...` 地址经 `MediaProxy` 播放（同样通过 `bench_decode --douyin-url` 走回环代理）。`url_list` 中直连 `*.douyinvod.com` 的 CDN 地址经本机代理/直连 curl 均返回 `HTTP 403 Forbidden`（openresty），故未采用。
+- 上述 1080p 档地址来自同一条推荐流响应（`bit_rate` 质量档），未使用任何硬编码或外部抓取地址；只测试了真实 1080p 视频。完整查询串（含 `sign`/`biz_sign`/`signature`）未落盘到本仓库文档。
+
+## 4. 实测输出
+
+### 4.1 1080p（`normal_1080_0`，1920x1080）实测 4 次（release，`--frames 300`，均 exit=0）
+
+```
+--- 运行 1 ---
+decoder: 1920x1080 subtype=NV12 adapter="Intel(R) Iris(R) Xe Graphics"
+bench: frames=300 dxgi=300 wall_ms=11764.4 avg_frame_ms=39.21 fps=25.5 cpu_one_core_pct=98.3 cpu_total_pct=6.14 peak_working_set_mb=181.7 pts=66..10033 logical_cpus=16
+--- 运行 2 ---
+decoder: 1920x1080 subtype=NV12 adapter="Intel(R) Iris(R) Xe Graphics"
+bench: frames=300 dxgi=300 wall_ms=14154.9 avg_frame_ms=47.18 fps=21.2 cpu_one_core_pct=95.3 cpu_total_pct=5.95 peak_working_set_mb=195.0 pts=66..5049 logical_cpus=16
+--- 运行 3 ---
+decoder: 1920x1080 subtype=NV12 adapter="Intel(R) Iris(R) Xe Graphics"
+bench: frames=300 dxgi=300 wall_ms=13513.5 avg_frame_ms=45.04 fps=22.2 cpu_one_core_pct=97.2 cpu_total_pct=6.08 peak_working_set_mb=178.2 pts=66..10033 logical_cpus=16
+--- 运行 4 ---
+decoder: 1920x1080 subtype=NV12 adapter="Intel(R) Iris(R) Xe Graphics"
+bench: frames=300 dxgi=300 wall_ms=15076.0 avg_frame_ms=50.25 fps=19.9 cpu_one_core_pct=99.5 cpu_total_pct=6.22 peak_working_set_mb=192.6 pts=133..10100 logical_cpus=16
+```
+
+- 4 次均为硬解表面（`dxgi=300/300`）、真实 1080p，帧时长 10s（`pts=66..10033`，30fps）或 5s 60fps（`pts=66..5049`）。
+- 区间：`avg_frame_ms` 39.2–50.3 ms（19.9–25.5 fps）；`cpu_total_pct` 5.95–6.22%；`cpu_one_core_pct` 95.3–99.5%；`peak_working_set_mb` 178.2–195.0 MB。
+
+### 4.2 540p 对照（feed 第一条默认 `play_addr`，576 线，release，`--frames 300`，均 exit=0）
+
+```
+decoder: 1024x576 subtype=NV12 adapter="Intel(R) Iris(R) Xe Graphics"
+bench: frames=268 dxgi=268 wall_ms=4039.6 avg_frame_ms=15.07 fps=66.3 cpu_one_core_pct=97.1 cpu_total_pct=6.07 peak_working_set_mb=120.6 pts=66..8966 logical_cpus=16
+decoder: 768x576 subtype=NV12 adapter="Intel(R) Iris(R) Xe Graphics"
+bench: frames=300 dxgi=300 wall_ms=2651.0 avg_frame_ms=8.84 fps=113.2 cpu_one_core_pct=88.4 cpu_total_pct=5.53 peak_working_set_mb=122.2 pts=66..10033 logical_cpus=16
+decoder: 1024x576 subtype=NV12 adapter="Intel(R) Iris(R) Xe Graphics"
+bench: frames=300 dxgi=300 wall_ms=3863.5 avg_frame_ms=12.88 fps=77.6 cpu_one_core_pct=93.0 cpu_total_pct=5.81 peak_working_set_mb=122.9 pts=66..10033 logical_cpus=16
+decoder: 1024x576 subtype=NV12 adapter="Intel(R) Iris(R) Xe Graphics"
+bench: frames=300 dxgi=300 wall_ms=4715.5 avg_frame_ms=15.72 fps=63.6 cpu_one_core_pct=103.4 cpu_total_pct=6.46 peak_working_set_mb=122.4 pts=66..10033 logical_cpus=16
+decoder: 1024x576 subtype=NV12 adapter="Intel(R) Iris(R) Xe Graphics"
+bench: frames=300 dxgi=300 wall_ms=3989.7 avg_frame_ms=13.30 fps=75.2 cpu_one_core_pct=103.4 cpu_total_pct=6.46 peak_working_set_mb=120.3 pts=66..10033 logical_cpus=16
+```
+
+- 576 线每帧已占满约 1 个核心（`cpu_one_core_pct` 88–103%），像素吞吐约 37–50 M px/s；1080p 像素数为 576p 的 3.5 倍，耗时相应升至 39–50 ms/帧、吞吐约 41–53 M px/s，与“转换主导、每像素吞吐恒定”一致。
+- 逐像素标量转换循环 + 每帧新建 `Vec<u8>`（1080p RGBA 约 8.3 MB/帧）是主要 CPU 消耗；硬解本身与网络（回环代理）不是瓶颈——`dxgi=300`、墙钟时间与 300 帧 × 每帧转换耗时基本一致（300×39ms≈11.7s）。
+
+## 5. 判定结果
+
+按规则逐项对照 1080p 实测：
+
+| 指标 | 目标/阈值（判定规则） | 实测（1080p，4 次） | 是否达标 |
+| --- | --- | --- | --- |
+| `avg_frame_ms` | ≤ 15 ms | 39.21 / 47.18 / 45.04 / 50.25 ms | **否**（均大幅超出；30fps 需 ≤33.3ms，已无法维持 30fps） |
+| `cpu_total_pct` | ≤ 6 % | 6.14 / 5.95 / 6.08 / 6.22 %（16 逻辑核） | **否**（3/4 次 >6%；且单核占用已 95–100%，在参考机 i5-8250U 8 逻辑核上折算约 12% 总占用） |
+| `peak_working_set_mb` | 参考 ≤ 400 MB（PRD §6） | 178.2–195.0 MB | 是 |
+
+判定：`avg_frame_ms ≤ 15ms` 与 `cpu_total_pct ≤ 6%` 同时不满足（`avg_frame_ms` 明显超标、`cpu_total_pct` 也高于阈值），
+
+**decision = `needs-optimization`**
+
+按计划要求：**暂停执行**，不自行选择渲染架构；以下 A/B/C 方案与实测数据一并呈报用户，待用户选择后再继续（Task 2 的 `Player` 帧类型接口不变，渲染优化只影响 Task 5 的上传/绘制路径）。
+
+## 6. A / B / C 方案权衡（待用户选择）
+
+### A. 优化 CPU 路径
+
+- 做法：优化 `convert_surface` 的 NV12→RGBA 标量循环（去掉逐像素边界检查、整型定点 YUV→RGB、按行处理 UV 共享行、消除 `Vec` 每帧分配、复用帧缓冲）；保持现有 RGBA 上传管线与 `VideoFrame.rgba` 接口不变。
+- 预期：当前单核 ~100% / 39–50ms 每帧；若转换提速 3–5 倍，每帧转换降到 ~8–13ms，可满足 `avg_frame_ms ≤ 15ms` 与 `cpu_total_pct ≤ 6%`（16 核）。需实测验证（估算值，非承诺）。
+- 优点：改动最小、风险最低、`VideoFrame`/egui RGBA 上传路径与既有测试不变；内存仍每帧 ~8.3MB RGBA（可在 Task 5 做缓冲复用）。
+- 缺点：CPU 仍需承担颜色转换（~1 核以内）；剩余优化空间受限于软件标量转换与 4B/px 回读带宽；i5-8250U 等弱机上余量更小。
+
+### B. NV12 双平面上传 + wgpu 着色器 YUV→RGB
+
+- 做法：CPU 只回读拷贝 NV12 两个平面（1.5 字节/像素，1080p 约 3.1MB/帧，相比 RGBA 的 8.3MB 少约 63%），CPU 不做颜色转换；在 `egui_wgpu` 自定义回调里把两张纹理（或 R8/RG8 视图）传给着色器采样并做 YUV→RGB。需要自定义 `egui_wgpu::Callback`/`paint`、纹理注册与 downlevel 考虑；`VideoFrame` 帧数据形态会变（Task 2 接口需预留或保持 RGBA 兼容层）。
+- 优点：CPU 侧转换开销近乎归零，回读带宽降 63%，长期性能余量最大；仍是纯 CPU→GPU 上传，不涉及跨 API 共享互操作，复杂度低于 C。
+- 缺点：改动 medium（着色器 + 回调 + 纹理生命周期 + 色彩标准/bt601/bt709 处理 + 需与 egui 渲染顺序配合）；Task 5 的 UI 上传路径需相应改写与额外测试。
+
+### C. D3D11On12 / 共享句柄零拷贝
+
+- 做法：解码纹理直接共享给 wgpu（DX12），CPU 零拷贝；需验证 wgpu hal 的 DX12 互操作（D3D11On12 或 NT 共享句柄 `IDXGIResource::Share` → wgpu D3D12 打开），并处理同步/帧生命周期。
+- 优点：理论最优，CPU 零拷贝、零转换，内存/带宽最低，最有利于移动端/弱 GPU 场景。
+- 缺点：复杂度最高，Windows 图形驱动/egui-wgpu 版本耦合强，warp/集显兼容性与跨设备同步风险大，验证与测试成本最高；仍需要着色器做 NV12→RGB。
+
+## 7. 复现与收口校验
+
+在 `Z:/Project/Rust/mydouyin-rs`、`export PATH="$HOME/.cargo/bin:$PATH"` 下执行（本轮实际结果）：
+
+| 命令 | 结果 |
+| --- | --- |
+| `cargo fmt --all -- --check` | exit=0（无输出） |
+| `cargo test -p mydouyin-media` | exit=0；7 passed, 0 failed（含 `perf::tests::cpu_percent_scales_by_logical_cpus`） |
+| `cargo check -p mydouyin-media --all-targets` | exit=0 |
+| `cargo clippy -p mydouyin-media --all-targets -- -D warnings` | exit=0（无告警） |
+| `cargo build --release -p mydouyin-media --example bench_decode` | exit=0 |
+| `bench_decode --douyin-url "$url" --frames 300`（1080p） | exit=0，输出见第 4.1 节 |
+
+> 用户选定 A/B/C 后，在此处追加一行“选择结果：<A|B|C>（日期）”，并同步 ledger 后再继续后续任务。

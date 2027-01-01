@@ -194,7 +194,8 @@ pub fn send_write(
 /// - HTTP 200 且 status_code=0 时校验发布响应：空响应/非 JSON → [`WriteFailure::Unconfirmed`]；
 ///   业务错误（status_msg）→ [`WriteFailure::Refused`]（携带中文消息）；code 8 → 需登录；
 /// - 网络/eval 错误或超时、无法解析的写回复 → [`WriteFailure::Unconfirmed`]；
-/// - 其它 HTTP 非 200 或未接受 → [`WriteFailure::Refused`]。
+/// - 其它 HTTP 非 200 或未接受 → [`WriteFailure::Refused`]（固定 `评论发送失败（HTTP n）`
+///   文案，不透出原始响应体）。
 pub fn send_comment_publish(
     page: &dyn WebPage,
     gate: &WriteGate,
@@ -237,9 +238,11 @@ pub fn send_comment_publish(
                 // HTTP 200 但 status_code 非 0（非 8）：解析业务错误消息（参考 Go PublishedComment）。
                 finish_comment_publish_reply(reply)
             } else {
+                // 非 200 响应体可能是多 KB 的 HTML/WAF 页面：用固定文案，不把原始 body
+                // 透出到 CommentPublishState.message/CoreEvent::Error/日志。
                 Err(WriteFailure::Refused {
                     http: reply.http,
-                    text: reply.text,
+                    text: format!("评论发送失败（HTTP {}）", reply.http),
                 })
             }
         }
@@ -267,7 +270,7 @@ fn finish_comment_publish_reply(reply: WriteReply) -> Result<WriteReply, WriteFa
     }
 }
 
-fn truncate_chars(s: &str, max: usize) -> String {
+pub(crate) fn truncate_chars(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
         s.to_string()
     } else {
@@ -638,7 +641,7 @@ mod tests {
     }
 
     #[test]
-    fn comment_publish_http_500_is_refused_without_retry() {
+    fn comment_publish_http_500_is_refused_with_fixed_message_without_retry() {
         let page = MockPage::new(vec![
             Ok(r#"{"http":500,"code":null,"text":"server error"}"#.to_string()),
             publish_ok_raw(),
@@ -646,7 +649,31 @@ mod tests {
         match publish(&page, "aweme_id=v1&text=hi") {
             Err(WriteFailure::Refused { http, text }) => {
                 assert_eq!(http, 500);
-                assert_eq!(text, "server error");
+                assert_eq!(text, "评论发送失败（HTTP 500）");
+                assert!(!text.contains("server error"));
+            }
+            other => panic!("expected Refused, got {other:?}"),
+        }
+        assert_eq!(page.script_count(), 1);
+    }
+
+    #[test]
+    fn comment_publish_non_200_html_body_is_not_exposed() {
+        // 多 KB HTML/WAF 页：固定文案，不透出原始响应体到提示/错误事件。
+        let huge_html = format!("<html>{}</html>", "x".repeat(4096));
+        let page = MockPage::new(vec![Ok(serde_json::json!({
+            "http": 403,
+            "code": null,
+            "text": huge_html,
+            "passport": "",
+            "verify": false
+        })
+        .to_string())]);
+        match publish(&page, "aweme_id=v1&text=hi") {
+            Err(WriteFailure::Refused { http, text }) => {
+                assert_eq!(http, 403);
+                assert_eq!(text, "评论发送失败（HTTP 403）");
+                assert!(text.chars().count() <= 200);
             }
             other => panic!("expected Refused, got {other:?}"),
         }

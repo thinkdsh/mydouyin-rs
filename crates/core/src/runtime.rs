@@ -61,8 +61,8 @@ use crate::verify::{
 };
 pub use crate::verify::{CommentDraft, ImageAttachment, InteractionSnapshot, WriteContext};
 use crate::write::{
-    send_comment_publish, send_write, validate_follow_reply, PendingWrite, WriteFailure, WriteGate,
-    DEFAULT_RETRY_DELAY, MSG_COMMENT_UNCONFIRMED,
+    send_comment_publish, send_write, truncate_chars, validate_follow_reply, PendingWrite,
+    WriteFailure, WriteGate, DEFAULT_RETRY_DELAY, MSG_COMMENT_UNCONFIRMED,
 };
 
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
@@ -937,13 +937,20 @@ pub fn published_comment_from_reply(
     }
 }
 
-/// 评论发布失败中文摘要：Refused 保留服务端业务消息（非空时），Web 原样透出图片/页面错误。
+/// 评论发布失败中文摘要：Refused 保留服务端业务消息（非空时，限制 200 字），Web 原样透出图片/页面错误；
+/// 续接重发的模糊失败（重试耗尽/未确认）与首次发布一致提示先刷新确认，避免手动重试重复发帖。
 pub fn publish_failure_message(failure: &WriteFailure) -> String {
     match failure {
         WriteFailure::NeedLogin => "抖音说没登录，请重新扫码登录".to_string(),
-        WriteFailure::Refused { text, .. } if !text.trim().is_empty() => text.trim().to_string(),
+        WriteFailure::Refused { text, .. } if !text.trim().is_empty() => {
+            truncate_chars(text.trim(), 200)
+        }
         WriteFailure::Refused { http, .. } => format!("抖音拒绝了评论（HTTP {http}）"),
         WriteFailure::Web(msg) => msg.clone(),
+        // Passport 验证后续接重发只发一次：重试耗尽/未确认都无法判断是否已发出，不得提示“稍后重试”。
+        WriteFailure::RetriesExhausted(_) | WriteFailure::Unconfirmed(_) => {
+            MSG_COMMENT_UNCONFIRMED.to_string()
+        }
         other => write_failure_message(other),
     }
 }
@@ -6677,6 +6684,36 @@ mod tests {
         assert_eq!(
             publish_failure_message(&WriteFailure::NotSigned),
             write_failure_message(&WriteFailure::NotSigned)
+        );
+        // 服务端业务消息过长时截断到 200 字。
+        assert_eq!(
+            publish_failure_message(&WriteFailure::Refused {
+                http: 200,
+                text: "错".repeat(300)
+            })
+            .chars()
+            .count(),
+            200
+        );
+        // 续接重发模糊失败（重试耗尽/未确认）与首次发布一致：提示先刷新确认，不提示“稍后重试”。
+        assert_eq!(
+            publish_failure_message(&WriteFailure::RetriesExhausted(
+                "抖音没接受（HTTP 502）：<html>bad gateway</html>".into()
+            )),
+            MSG_COMMENT_UNCONFIRMED
+        );
+        assert_eq!(
+            publish_failure_message(&WriteFailure::Unconfirmed(
+                crate::write::MSG_WRITE_UNCONFIRMED.to_string()
+            )),
+            MSG_COMMENT_UNCONFIRMED
+        );
+        // 非发布写操作的歧义失败仍用通用文案。
+        assert_eq!(
+            write_failure_message(&WriteFailure::RetriesExhausted(
+                "抖音没接受（HTTP 502）：x".into()
+            )),
+            "操作失败，请稍后重试"
         );
 
         assert!(MSG_COMMENT_PUBLISH_NEED_LOGIN.contains("请先登录"));

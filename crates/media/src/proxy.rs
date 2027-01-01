@@ -45,9 +45,11 @@ impl MediaProxy {
         let routes_bg = routes.clone();
         let stop_bg = stop.clone();
         thread::spawn(move || {
+            // 流式响应体不应受总时长限制（reqwest blocking 的 `.timeout()` 会覆盖响应体传输，
+            // 慢 CDN / 大 1080p 条目超过 30s 会被中途截断）；上游仅靠 connect_timeout 在死/黑洞地址时回退，
+            // 传输中途停滞由客户端 / MF 侧与 OS TCP 处理。
             let client = Client::builder()
                 .connect_timeout(Duration::from_secs(8))
-                .timeout(Duration::from_secs(30))
                 .build()
                 .expect("proxy reqwest client");
             while !stop_bg.load(Ordering::Relaxed) {

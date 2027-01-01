@@ -96,6 +96,11 @@ pub fn show_settings(ui: &mut egui::Ui, settings: &mut Settings, handle: &CoreHa
         settings.autoplay_next = autoplay_next;
         handle.send(UiCommand::SetAutoplayNext(autoplay_next));
     }
+    let mut danmaku_enabled = settings.danmaku_enabled;
+    if ui.checkbox(&mut danmaku_enabled, "显示弹幕").changed() {
+        settings.danmaku_enabled = danmaku_enabled;
+        handle.send(UiCommand::SetDanmakuEnabled(danmaku_enabled));
+    }
     let mut loop_one = settings.loop_one;
     if ui.checkbox(&mut loop_one, "循环单集").changed() {
         // core 只提供 ToggleLoop 切换命令。

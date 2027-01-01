@@ -20,6 +20,10 @@ use crate::accounts_ui::{
     MSG_IMPORT_PLACEHOLDER,
 };
 use crate::comments::CommentsPanel;
+use crate::danmaku::{
+    draw_danmaku, show_composer, DanmakuOverlay, DANMAKU_LANES, DANMAKU_LIFETIME_MS,
+    DANMAKU_OPACITY,
+};
 use crate::layout::{compute_video_layout, ScaleMode};
 use crate::settings_panel::{format_time, rate_label, truncate_chars, RATE_OPTIONS, SMART_QUALITY};
 use crate::shortcuts::{self, ShortcutAction};
@@ -44,6 +48,8 @@ pub const VERIFY_MODAL_TITLE: &str = "抖音要求验证，请在弹出的窗口
 /// 当前播放视频的展示元信息（来自 `CoreEvent::VideoStarted`）。
 #[derive(Debug, Clone)]
 struct CurrentMeta {
+    /// 当前播放视频 ID（用于匹配 `CoreEvent::Danmaku` 快照归属）。
+    id: String,
     desc: String,
     author: String,
     /// 作者数字 UID（空表示缺失：禁用关注按钮）。
@@ -91,6 +97,8 @@ pub struct MydouyinApp {
     interaction: Option<InteractionSnapshot>,
     /// 评论抽屉视图状态（X 快捷键/评论按钮切换，面板渲染与图片/表情缓存）。
     comments: CommentsPanel,
+    /// 弹幕叠加层状态（当前视频可见集合 + 发送输入框）。
+    danmaku: DanmakuOverlay,
     shot: Option<PathBuf>,
     shot_requested: bool,
     frames_shown: u64,
@@ -143,6 +151,7 @@ impl MydouyinApp {
             error_banner: None,
             interaction: None,
             comments: CommentsPanel::new(),
+            danmaku: DanmakuOverlay::new(),
             shot,
             shot_requested: false,
             frames_shown: 0,
@@ -163,6 +172,7 @@ impl MydouyinApp {
             match evt {
                 CoreEvent::Frame(f) => latest = Some(f),
                 CoreEvent::VideoStarted {
+                    id,
                     desc,
                     author,
                     author_uid,
@@ -175,7 +185,10 @@ impl MydouyinApp {
                     ..
                 } => {
                     let _ = (width, height);
+                    // 切换视频：清空旧视频弹幕可见集合（新视频弹幕随后由 Danmaku 事件填充）。
+                    self.danmaku.reset_for_video(&id);
                     self.meta = Some(CurrentMeta {
+                        id,
                         desc,
                         author,
                         author_uid,
@@ -269,6 +282,10 @@ impl MydouyinApp {
                 }
                 // 后台读取原始结果透传事件（评论读取已在 core 解析并转成 Comments/Replies/Emojis）。
                 CoreEvent::ReadData { .. } => {}
+                CoreEvent::Danmaku { video_id, items } => {
+                    let current = self.meta.as_ref().map(|m| m.id.as_str());
+                    self.danmaku.apply_snapshot(&video_id, items, current);
+                }
                 CoreEvent::Interaction(snapshot) => self.interaction = Some(snapshot),
                 CoreEvent::Error(msg) => self.error_banner = Some(msg),
             }
@@ -344,6 +361,8 @@ impl MydouyinApp {
                     self.set_fullscreen(ctx, false);
                 } else if self.show_import_dialog {
                     self.show_import_dialog = false;
+                } else if self.danmaku.composer_open {
+                    self.danmaku.close_composer();
                 } else if self.show_settings || self.show_history || self.show_account_panel {
                     self.show_settings = false;
                     self.show_history = false;
@@ -422,6 +441,7 @@ impl MydouyinApp {
             || self.verify_message.is_some()
             || self.error_banner.is_some()
             || self.comments.open
+            || self.danmaku.composer_open
         {
             self.controls_visible = true;
             if hovering_bottom || !self.playing || self.ended {
@@ -440,6 +460,7 @@ impl MydouyinApp {
             && !self.verify_active
             && self.verify_message.is_none()
             && !self.comments.open
+            && !self.danmaku.composer_open
             && now.duration_since(self.last_activity) > OVERLAY_IDLE
         {
             self.controls_visible = false;
@@ -454,6 +475,7 @@ impl MydouyinApp {
             .show(ui, |ui| {
                 let avail = ui.available_size();
                 let (rect, response) = ui.allocate_exact_size(avail, egui::Sense::click());
+                let mut video_rect: Option<egui::Rect> = None;
                 if let Some(tex) = &self.tex {
                     let l = compute_video_layout(
                         rect.width(),
@@ -473,6 +495,7 @@ impl MydouyinApp {
                         );
                         ui.painter()
                             .image(tex.id(), target, uv, egui::Color32::WHITE);
+                        video_rect = Some(target);
                     }
                 } else {
                     ui.painter().text(
@@ -482,6 +505,20 @@ impl MydouyinApp {
                         egui::FontId::proportional(24.0),
                         egui::Color32::from_gray(200),
                     );
+                }
+                // 弹幕叠加层：仅在开启且已有视频画面时绘制；只用 painter，不拦截鼠标。
+                if self.settings.danmaku_enabled {
+                    if let Some(vrect) = video_rect {
+                        draw_danmaku(
+                            ui.painter(),
+                            vrect,
+                            &self.danmaku.items,
+                            self.progress_ms,
+                            DANMAKU_LIFETIME_MS,
+                            DANMAKU_LANES,
+                            DANMAKU_OPACITY,
+                        );
+                    }
                 }
                 if response.clicked() {
                     if self.clear_screen {
@@ -540,6 +577,7 @@ impl MydouyinApp {
         let mut toggle_history = false;
         let mut toggle_clear = false;
         let mut toggle_comments = false;
+        let mut toggle_danmaku_input = false;
 
         egui::Area::new(egui::Id::unique("bottom_controls"))
             .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -8.0))
@@ -730,6 +768,26 @@ impl MydouyinApp {
                             if ui.selectable_label(self.comments.open, "评论").clicked() {
                                 toggle_comments = true;
                             }
+                            // 弹幕开关 + 发送入口（控制条；小窗模式按现有布局不显示）。
+                            let danmaku_label = if self.settings.danmaku_enabled {
+                                "弹幕:开"
+                            } else {
+                                "弹幕:关"
+                            };
+                            if ui
+                                .selectable_label(self.settings.danmaku_enabled, danmaku_label)
+                                .clicked()
+                            {
+                                cmds.push(UiCommand::SetDanmakuEnabled(
+                                    !self.settings.danmaku_enabled,
+                                ));
+                            }
+                            if ui
+                                .selectable_label(self.danmaku.composer_open, "发弹幕")
+                                .clicked()
+                            {
+                                toggle_danmaku_input = true;
+                            }
                         });
                     });
             });
@@ -764,6 +822,9 @@ impl MydouyinApp {
         }
         if toggle_comments {
             self.toggle_comments();
+        }
+        if toggle_danmaku_input {
+            self.danmaku.toggle_composer();
         }
     }
 
@@ -1170,6 +1231,9 @@ impl eframe::App for MydouyinApp {
                 self.show_account_button(&ctx);
             }
             self.show_bottom_controls(&ctx, bar_w);
+        }
+        if let Some((text, at_ms)) = show_composer(&ctx, &mut self.danmaku, self.progress_ms) {
+            self.handle.send(UiCommand::SendDanmaku { text, at_ms });
         }
         self.show_login_banner(&ctx);
         self.show_verify_banner(&ctx);

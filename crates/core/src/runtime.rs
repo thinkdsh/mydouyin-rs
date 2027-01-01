@@ -23,6 +23,8 @@ use mydouyin_api::comment::{
     REPLIES_PATH,
 };
 pub use mydouyin_api::comment::{Comment, CommentPic, Emoji, PublishMention, PublishedComment};
+pub use mydouyin_api::danmaku::Danmaku;
+use mydouyin_api::danmaku::{danmaku_query, danmaku_send_request, parse_danmaku, DANMAKU_PATH};
 use mydouyin_api::feed::{parse_feed, FeedItem, FEED_PATH};
 use mydouyin_api::http::{ApiError, DEFAULT_PROFILE};
 use mydouyin_api::upload::{
@@ -110,6 +112,22 @@ pub const MSG_COMMENT_PUBLISH_EMPTY: &str = "请输入评论内容或添加图�
 pub const MSG_COMMENT_PUBLISH_NO_VIDEO: &str = "缺少视频 ID";
 /// 评论发布线程启动失败提示。
 const MSG_COMMENT_PUBLISH_SPAWN_FAILED: &str = "评论发布线程启动失败，请稍后重试";
+/// 弹幕拉取窗口长度（毫秒；参考 Go 每 32 秒一个窗口）。
+pub const DANMAKU_WINDOW_MS: i64 = 32_000;
+/// 单视频弹幕缓存上限（超出时保留较晚的条目）。
+pub const DANMAKU_CACHE_LIMIT: usize = 2000;
+/// 单条弹幕正文最大字符数（按字符计）。
+pub const DANMAKU_MAX_CHARS: usize = 100;
+/// 未登录发送弹幕的固定提示。
+pub const MSG_DANMAKU_NEED_LOGIN: &str = "请先登录后发送弹幕";
+/// 弹幕正文为空提示。
+pub const MSG_DANMAKU_EMPTY: &str = "请输入弹幕内容";
+/// 弹幕正文超长提示。
+pub const MSG_DANMAKU_TOO_LONG: &str = "弹幕内容过长（最多 100 字）";
+/// 发送弹幕缺少视频 ID 提示。
+pub const MSG_DANMAKU_NO_VIDEO: &str = "缺少视频 ID";
+/// 当前账号缺少数字用户 ID 提示。
+pub const MSG_DANMAKU_NO_UID: &str = "当前账号缺少用户 ID，请重新登录";
 /// 获取传图凭证的单次 JS eval 超时。
 const UPLOAD_AUTH_TIMEOUT: Duration = Duration::from_secs(15);
 /// 同会话签名页正在关闭时的固定提示（阻止复用同一 WebView2 user_data_dir）。
@@ -221,6 +239,13 @@ pub enum UiCommand {
     FetchImage {
         url: String,
     },
+    /// 发送弹幕（`at_ms` 为视频内出现时间毫秒；经写闸门提交，成功并入缓存广播）。
+    SendDanmaku {
+        text: String,
+        at_ms: i64,
+    },
+    /// 开关弹幕显示：持久化设置、广播 `Settings` 并清理/恢复弹幕拉取。
+    SetDanmakuEnabled(bool),
     Shutdown,
 }
 
@@ -324,6 +349,12 @@ pub enum CoreEvent {
     Image {
         url: String,
         bytes: Vec<u8>,
+    },
+    /// 当前视频弹幕快照（`items` 为该视频已缓存并按 `at_ms` 升序的完整列表；
+    /// 切换视频或关闭弹幕时以空列表通知清理）。
+    Danmaku {
+        video_id: String,
+        items: Vec<Danmaku>,
     },
     Error(String),
 }
@@ -962,6 +993,150 @@ pub fn should_reload_comments_after_publish(
     published_video_id: &str,
 ) -> bool {
     comments_open && comments_video_id == published_video_id
+}
+
+// ---------------------------------------------------------------------------
+// 弹幕纯逻辑（Task 8）
+// ---------------------------------------------------------------------------
+
+/// 弹幕窗口起点：向下对齐到 [`DANMAKU_WINDOW_MS`] 边界（负进度按 0）。
+pub fn danmaku_window_start(position_ms: i64) -> i64 {
+    (position_ms.max(0) / DANMAKU_WINDOW_MS) * DANMAKU_WINDOW_MS
+}
+
+/// 计算当前应拉取的弹幕窗口（当前窗口 + 下一窗口）：
+/// - 弹幕关闭或视频 ID 为空 → 不拉取；
+/// - 已请求过的窗口起点跳过（避免进度推进/失败时重复拉取）；
+/// - 已知时长时跳过起点不早于视频末尾的窗口。
+///
+/// 返回值按窗口起点升序，每项为 `[from_ms, to_ms)`（`to_ms = from_ms + 32000`）。
+pub fn danmaku_fetch_plan(
+    enabled: bool,
+    video_id: &str,
+    position_ms: i64,
+    duration_ms: i64,
+    requested: &HashSet<i64>,
+) -> Vec<(i64, i64)> {
+    if !enabled || video_id.trim().is_empty() {
+        return Vec::new();
+    }
+    let start = danmaku_window_start(position_ms);
+    let mut out = Vec::new();
+    for offset in [0, DANMAKU_WINDOW_MS] {
+        let from = start + offset;
+        if duration_ms > 0 && from >= duration_ms {
+            continue;
+        }
+        if requested.contains(&from) {
+            continue;
+        }
+        out.push((from, from + DANMAKU_WINDOW_MS));
+    }
+    out
+}
+
+/// 合并弹幕窗口结果：按 `(at_ms, text)` 去重追加，按 `at_ms` 稳定升序排序，
+/// 超过 `limit` 条时丢弃最早的条目（保留最近 `limit` 条）；空文本跳过。
+/// 返回合并后的完整列表。
+pub fn merge_danmaku(
+    existing: &mut Vec<Danmaku>,
+    incoming: Vec<Danmaku>,
+    limit: usize,
+) -> Vec<Danmaku> {
+    for item in incoming {
+        if item.text.trim().is_empty() {
+            continue;
+        }
+        if existing
+            .iter()
+            .any(|d| d.at_ms == item.at_ms && d.text == item.text)
+        {
+            continue;
+        }
+        existing.push(item);
+    }
+    existing.sort_by_key(|d| d.at_ms);
+    if limit > 0 && existing.len() > limit {
+        let excess = existing.len() - limit;
+        existing.drain(..excess);
+    }
+    existing.clone()
+}
+
+/// 校验并归一弹幕正文：trim 后非空且字符数 ≤ [`DANMAKU_MAX_CHARS`]。
+pub fn validate_danmaku_text(text: &str) -> Result<String, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(MSG_DANMAKU_EMPTY.to_string());
+    }
+    if trimmed.chars().count() > DANMAKU_MAX_CHARS {
+        return Err(MSG_DANMAKU_TOO_LONG.to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+/// 把弹幕出现时间钳制到 `[0, duration_ms]`（时长未知/非正时仅保证非负）。
+pub fn clamp_danmaku_at_ms(at_ms: i64, duration_ms: i64) -> i64 {
+    if duration_ms > 0 {
+        at_ms.clamp(0, duration_ms)
+    } else {
+        at_ms.max(0)
+    }
+}
+
+/// 发送弹幕的前置校验与写请求构造（纯逻辑，可离线单测）：
+/// - 未登录 → [`MSG_DANMAKU_NEED_LOGIN`]；
+/// - 正文空/超长 → [`MSG_DANMAKU_EMPTY`] / [`MSG_DANMAKU_TOO_LONG`]；
+/// - 缺少视频 ID → [`MSG_DANMAKU_NO_VIDEO`]；缺少账号数字 ID → [`MSG_DANMAKU_NO_UID`]；
+/// - `at_ms` 钳制到视频时长内；返回 `(WriteContext::Danmaku, WriteRequest)`。
+pub fn plan_danmaku_send(
+    logged_in: bool,
+    video_id: Option<&str>,
+    uid: &str,
+    text: &str,
+    at_ms: i64,
+    duration_ms: i64,
+) -> Result<(WriteContext, WriteRequest), String> {
+    if !logged_in {
+        return Err(MSG_DANMAKU_NEED_LOGIN.to_string());
+    }
+    let text = validate_danmaku_text(text)?;
+    let video_id = video_id.map(str::trim).unwrap_or("");
+    if video_id.is_empty() {
+        return Err(MSG_DANMAKU_NO_VIDEO.to_string());
+    }
+    let uid = uid.trim();
+    if uid.is_empty() {
+        return Err(MSG_DANMAKU_NO_UID.to_string());
+    }
+    let at_ms = clamp_danmaku_at_ms(at_ms, duration_ms);
+    let ctx = WriteContext::Danmaku {
+        video_id: video_id.to_string(),
+        text: text.clone(),
+        at_ms,
+        uid: uid.to_string(),
+    };
+    let request = danmaku_send_request(video_id, uid, at_ms, &text);
+    Ok((ctx, request))
+}
+
+/// 将写成功的弹幕并入该视频缓存并返回合并后的列表（供当前视频广播 `Danmaku`）。
+pub fn merge_danmaku_success(
+    cache: &mut HashMap<String, Vec<Danmaku>>,
+    video_id: &str,
+    at_ms: i64,
+    text: &str,
+    limit: usize,
+) -> Vec<Danmaku> {
+    let entries = cache.entry(video_id.to_string()).or_default();
+    merge_danmaku(
+        entries,
+        vec![Danmaku {
+            at_ms,
+            text: text.to_string(),
+        }],
+        limit,
+    )
 }
 
 fn video_started_event(
@@ -1822,6 +1997,12 @@ struct CoreState {
     image_queue: VecDeque<String>,
     /// 当前运行的图片下载线程数（<= MAX_CONCURRENT_IMAGE_DOWNLOADS）。
     image_active: usize,
+    /// 弹幕当前所属视频 ID（切换视频时清理缓存并广播空快照）。
+    danmaku_video_id: String,
+    /// 按视频缓存的弹幕（按窗口去重追加，单视频限制 `DANMAKU_CACHE_LIMIT` 条）。
+    danmaku_cache: HashMap<String, Vec<Danmaku>>,
+    /// 每视频已请求过的弹幕窗口起点（避免进度推进/失败时重复拉取）。
+    danmaku_requested: HashMap<String, HashSet<i64>>,
 }
 
 impl CoreState {
@@ -1906,6 +2087,9 @@ impl CoreState {
             image_inflight: HashSet::new(),
             image_queue: VecDeque::new(),
             image_active: 0,
+            danmaku_video_id: String::new(),
+            danmaku_cache: HashMap::new(),
+            danmaku_requested: HashMap::new(),
         }
     }
 
@@ -1973,6 +2157,11 @@ impl CoreState {
             } else {
                 self.reset_comments_for_video(&item.id);
             }
+        }
+        // 弹幕随视频切换清理缓存并广播空快照（新视频在 VideoStarted 后重新拉取）。
+        if self.danmaku_video_id != item.id {
+            self.danmaku_video_id = item.id.clone();
+            self.clear_danmaku(&item.id);
         }
     }
 
@@ -3086,6 +3275,31 @@ impl CoreState {
             }
             return;
         }
+        if let WriteContext::Danmaku {
+            video_id,
+            text,
+            at_ms,
+            ..
+        } = ctx
+        {
+            // 成功：并入当前视频缓存并广播最新快照（立即可见）；已切到其它视频则不改可见集合。
+            if self.danmaku_video_id == *video_id
+                && self.current_video_id().as_deref() == Some(video_id.as_str())
+            {
+                let merged = merge_danmaku_success(
+                    &mut self.danmaku_cache,
+                    video_id,
+                    *at_ms,
+                    text,
+                    DANMAKU_CACHE_LIMIT,
+                );
+                let _ = self.evt_tx.send(CoreEvent::Danmaku {
+                    video_id: video_id.clone(),
+                    items: merged,
+                });
+            }
+            return;
+        }
         let aweme_id = match ctx {
             WriteContext::Like { aweme_id, .. }
             | WriteContext::Collect { aweme_id, .. }
@@ -3509,7 +3723,107 @@ impl CoreState {
         self.spawn_next_image_downloads();
     }
 
-    /// 处理后台读取任务返回的评论/回复/表情原始字节（在 core 线程解析并更新状态/事件）。
+    // --- 弹幕（Task 8） -------------------------------------------------------
+
+    /// 清理弹幕缓存/请求记录并广播空快照（关闭弹幕/视频切换时调用；进行中的读取结果
+    /// 会因视频 ID/开关守卫被丢弃）。
+    fn clear_danmaku(&mut self, video_id: &str) {
+        self.danmaku_cache.clear();
+        self.danmaku_requested.clear();
+        let _ = self.evt_tx.send(CoreEvent::Danmaku {
+            video_id: video_id.to_string(),
+            items: Vec::new(),
+        });
+    }
+
+    /// 按当前进度规划并启动弹幕窗口后台拉取（复用 Task 4/6 读取兜底任务；不阻塞 core）。
+    ///
+    /// 仅在弹幕开启且当前视频已开始后生效；窗口起点在发起请求时即记录，失败/验证中
+    /// 不会在每次进度事件重复触发（避免后台拉取失败刷请求/弹窗）。
+    fn maybe_fetch_danmaku(&mut self) {
+        if !self.settings.danmaku_enabled {
+            return;
+        }
+        let Some(cur) = self.current.as_ref() else {
+            return;
+        };
+        let video_id = cur.item.id.clone();
+        if video_id.trim().is_empty() || video_id != self.danmaku_video_id {
+            return;
+        }
+        let position_ms = cur.last_position_ms;
+        let duration_ms = cur.duration_ms;
+        let plan = {
+            let requested = self.danmaku_requested.entry(video_id.clone()).or_default();
+            danmaku_fetch_plan(true, &video_id, position_ms, duration_ms, requested)
+        };
+        for (from, to) in plan {
+            self.danmaku_requested
+                .entry(video_id.clone())
+                .or_default()
+                .insert(from);
+            self.start_read_task(
+                DANMAKU_PATH.to_string(),
+                danmaku_query(&video_id, duration_ms, from, to),
+                ReadPurpose::Danmaku {
+                    video_id: video_id.clone(),
+                    from_ms: from,
+                    to_ms: to,
+                },
+            );
+        }
+    }
+
+    /// 开关弹幕：持久化设置、广播 `Settings`；关闭时清理缓存并广播空快照，开启时
+    /// 清理已请求窗口记录并按当前进度立即拉取。
+    fn cmd_set_danmaku_enabled(&mut self, enabled: bool) {
+        self.settings.danmaku_enabled = enabled;
+        self.settings = self.settings.normalized();
+        self.persist_settings();
+        self.broadcast_settings();
+        if enabled {
+            if let Some(set) = self.danmaku_requested.get_mut(&self.danmaku_video_id) {
+                set.clear();
+            }
+            self.maybe_fetch_danmaku();
+        } else {
+            let video_id = if !self.danmaku_video_id.is_empty() {
+                self.danmaku_video_id.clone()
+            } else {
+                self.current_video_id().unwrap_or_default()
+            };
+            self.clear_danmaku(&video_id);
+        }
+    }
+
+    /// 发送弹幕：校验（登录/正文/视频/账号 UID）后经统一写闸门提交（`WriteContext::Danmaku`）。
+    fn cmd_send_danmaku(&mut self, text: String, at_ms: i64) {
+        let session = self.accounts.current.clone();
+        let uid = self
+            .accounts
+            .list
+            .iter()
+            .find(|a| a.session == session)
+            .map(|a| a.uid.clone())
+            .unwrap_or_default();
+        let video_id = self.current_video_id();
+        let duration_ms = self.current.as_ref().map(|c| c.duration_ms).unwrap_or(0);
+        match plan_danmaku_send(
+            self.has_login(),
+            video_id.as_deref(),
+            &uid,
+            &text,
+            at_ms,
+            duration_ms,
+        ) {
+            Ok((ctx, request)) => self.submit_write(ctx, request),
+            Err(msg) => {
+                let _ = self.evt_tx.send(CoreEvent::Error(msg));
+            }
+        }
+    }
+
+    /// 处理后台读取任务返回的评论/回复/表情/弹幕原始字节（在 core 线程解析并更新状态/事件）。
     fn handle_comment_read(&mut self, purpose: ReadPurpose, result: Result<Vec<u8>, String>) {
         match purpose {
             ReadPurpose::Comments {
@@ -3582,6 +3896,31 @@ impl CoreState {
                     self.comments.emojis_loaded = false;
                 }
             },
+            ReadPurpose::Danmaku {
+                video_id,
+                from_ms,
+                to_ms,
+            } => {
+                // 后台弹幕拉取失败/解析失败静默忽略（不打断播放、不刷 Error 横幅）。
+                let Ok(bytes) = result else {
+                    return;
+                };
+                let Ok(items) = parse_danmaku(&bytes, from_ms, to_ms) else {
+                    return;
+                };
+                if !self.settings.danmaku_enabled
+                    || self.danmaku_video_id != video_id
+                    || self.current_video_id().as_deref() != Some(video_id.as_str())
+                {
+                    return;
+                }
+                let entries = self.danmaku_cache.entry(video_id.clone()).or_default();
+                let merged = merge_danmaku(entries, items, DANMAKU_CACHE_LIMIT);
+                let _ = self.evt_tx.send(CoreEvent::Danmaku {
+                    video_id,
+                    items: merged,
+                });
+            }
             _ => {}
         }
     }
@@ -4248,6 +4587,8 @@ impl CoreState {
             }
             UiCommand::PublishComment { draft } => self.cmd_publish_comment(draft),
             UiCommand::FetchImage { url } => self.cmd_fetch_image(url),
+            UiCommand::SendDanmaku { text, at_ms } => self.cmd_send_danmaku(text, at_ms),
+            UiCommand::SetDanmakuEnabled(enabled) => self.cmd_set_danmaku_enabled(enabled),
             UiCommand::Shutdown => return true,
         }
         false
@@ -4293,6 +4634,8 @@ impl CoreState {
         } else {
             return;
         }
+        // 拖动到尚未拉取的时间段时按新进度预取弹幕窗口（已请求窗口跳过）。
+        self.maybe_fetch_danmaku();
         if was_ended {
             self.ended = false;
             self.playing = true;
@@ -4721,6 +5064,7 @@ impl CoreState {
         self.retry_context = None;
         let _ = self.evt_tx.send(started);
         let _ = self.evt_tx.send(CoreEvent::Frame(first_frame));
+        self.maybe_fetch_danmaku();
         self.emit_playback_state();
         if log_switch {
             let elapsed = cmd_at.elapsed();
@@ -4790,6 +5134,8 @@ impl CoreState {
                 switch_log = Some((cmd_at.elapsed(), since_player));
             }
             let _ = self.evt_tx.send(ev);
+            // VideoStarted 之后（且弹幕开启时）按当前进度拉取当前/下一 32s 窗口。
+            self.maybe_fetch_danmaku();
         }
         let _ = self.evt_tx.send(CoreEvent::Frame(Arc::new(frame)));
         if let Some((elapsed, since_player)) = switch_log {
@@ -4812,6 +5158,8 @@ impl CoreState {
             position_ms,
             duration_ms,
         });
+        // 播放进度推进时预取当前/下一弹幕窗口（已请求窗口跳过，不阻塞 core）。
+        self.maybe_fetch_danmaku();
         let due = self
             .current
             .as_ref()
@@ -6723,5 +7071,272 @@ mod tests {
         assert!(should_reload_comments_after_publish(true, "v1", "v1"));
         assert!(!should_reload_comments_after_publish(false, "v1", "v1"));
         assert!(!should_reload_comments_after_publish(true, "v1", "v2"));
+    }
+
+    fn dm(at_ms: i64, text: &str) -> Danmaku {
+        Danmaku {
+            at_ms,
+            text: text.to_string(),
+        }
+    }
+
+    #[test]
+    fn danmaku_window_plan_prefetches_current_and_next_and_respects_switches() {
+        assert_eq!(danmaku_window_start(-5), 0);
+        assert_eq!(danmaku_window_start(0), 0);
+        assert_eq!(danmaku_window_start(31_999), 0);
+        assert_eq!(danmaku_window_start(32_000), 32_000);
+        assert_eq!(danmaku_window_start(70_000), 64_000);
+
+        let none = HashSet::new();
+        // 起点在当前窗口：预取当前 + 下一窗口。
+        assert_eq!(
+            danmaku_fetch_plan(true, "v1", 1_000, 64_000, &none),
+            vec![(0, 32_000), (32_000, 64_000)]
+        );
+        // 跨入下一窗口：请求下一 + 再下一。
+        assert_eq!(
+            danmaku_fetch_plan(true, "v1", 32_000, 96_000, &none),
+            vec![(32_000, 64_000), (64_000, 96_000)]
+        );
+        // 窗口边界前 1ms 仍属当前窗口。
+        assert_eq!(
+            danmaku_fetch_plan(true, "v1", 31_999, 0, &none),
+            vec![(0, 32_000), (32_000, 64_000)]
+        );
+
+        // 已请求窗口跳过（不重复拉取）。
+        let mut requested = HashSet::new();
+        requested.insert(0i64);
+        assert_eq!(
+            danmaku_fetch_plan(true, "v1", 1_000, 0, &requested),
+            vec![(32_000, 64_000)]
+        );
+        requested.insert(32_000);
+        assert!(danmaku_fetch_plan(true, "v1", 1_000, 0, &requested).is_empty());
+
+        // 已知时长：跳过起点 >= 时长的窗口。
+        assert_eq!(
+            danmaku_fetch_plan(true, "v1", 0, 30_000, &none),
+            vec![(0, 32_000)]
+        );
+        assert_eq!(
+            danmaku_fetch_plan(true, "v1", 32_000, 40_000, &none),
+            vec![(32_000, 64_000)]
+        );
+        // 进度略超时长仍在最后一个有效窗口内；远超时长不再拉取。
+        assert_eq!(
+            danmaku_fetch_plan(true, "v1", 40_000, 40_000, &none),
+            vec![(32_000, 64_000)]
+        );
+        assert!(danmaku_fetch_plan(true, "v1", 70_000, 40_000, &none).is_empty());
+
+        // 设置开关/无视频：停止拉取。
+        assert!(danmaku_fetch_plan(false, "v1", 0, 64_000, &none).is_empty());
+        assert!(danmaku_fetch_plan(true, "", 0, 64_000, &none).is_empty());
+        assert!(danmaku_fetch_plan(true, "   ", 0, 64_000, &none).is_empty());
+        // 重新开启（清空 requested 后）会重新拉取当前窗口。
+        let cleared = HashSet::new();
+        assert_eq!(danmaku_fetch_plan(true, "v1", 0, 64_000, &cleared).len(), 2);
+    }
+
+    #[test]
+    fn merge_danmaku_dedupes_sorts_and_caps_per_video() {
+        let mut cache = Vec::new();
+        let merged = merge_danmaku(
+            &mut cache,
+            vec![
+                dm(3_000, "c"),
+                dm(1_000, "a"),
+                dm(1_000, "a"),
+                dm(2_000, "b"),
+            ],
+            10,
+        );
+        // 去重（同 at_ms+text）+ 按 at_ms 稳定升序；空文本跳过。
+        assert_eq!(merged, vec![dm(1_000, "a"), dm(2_000, "b"), dm(3_000, "c")]);
+        assert_eq!(cache, merged);
+
+        // 下一窗口追加不重复项；同时间不同文本都保留，相同文本重复不追加。
+        let merged = merge_danmaku(
+            &mut cache,
+            vec![
+                dm(1_000, "a"),
+                dm(1_000, "a2"),
+                dm(32_000, "d"),
+                dm(5_000, "  "),
+            ],
+            10,
+        );
+        assert_eq!(
+            merged,
+            vec![
+                dm(1_000, "a"),
+                dm(1_000, "a2"),
+                dm(2_000, "b"),
+                dm(3_000, "c"),
+                dm(32_000, "d"),
+            ]
+        );
+
+        // 限制条数：超过 limit 时丢弃最早的条目（保留最近 limit 条）。
+        let mut limited = Vec::new();
+        let merged = merge_danmaku(
+            &mut limited,
+            vec![dm(1, "1"), dm(2, "2"), dm(3, "3"), dm(4, "4")],
+            2,
+        );
+        assert_eq!(merged, vec![dm(3, "3"), dm(4, "4")]);
+
+        // 写成功并入缓存（重复成功不产生重复条目）；空缓存新建该视频条目。
+        let mut map: HashMap<String, Vec<Danmaku>> = HashMap::new();
+        map.insert("v1".into(), vec![dm(100, "旧")]);
+        let list = merge_danmaku_success(&mut map, "v1", 200, "新", DANMAKU_CACHE_LIMIT);
+        assert_eq!(list, vec![dm(100, "旧"), dm(200, "新")]);
+        let again = merge_danmaku_success(&mut map, "v1", 200, "新", DANMAKU_CACHE_LIMIT);
+        assert_eq!(again, list);
+        let other = merge_danmaku_success(&mut map, "v2", 50, "另一视频", DANMAKU_CACHE_LIMIT);
+        assert_eq!(other, vec![dm(50, "另一视频")]);
+        assert_eq!(map.len(), 2);
+    }
+
+    #[test]
+    fn danmaku_text_validation_and_at_clamp() {
+        assert_eq!(validate_danmaku_text("  你好  ").unwrap(), "你好");
+        assert_eq!(
+            validate_danmaku_text(""),
+            Err(MSG_DANMAKU_EMPTY.to_string())
+        );
+        assert_eq!(
+            validate_danmaku_text("  \t\n "),
+            Err(MSG_DANMAKU_EMPTY.to_string())
+        );
+        // 按字符计：100 个汉字通过，101 个拒绝；emoji 按 1 个字符计。
+        let ok100 = "弹".repeat(100);
+        assert_eq!(validate_danmaku_text(&ok100).unwrap(), ok100);
+        let long = "弹".repeat(101);
+        assert_eq!(
+            validate_danmaku_text(&long),
+            Err(MSG_DANMAKU_TOO_LONG.to_string())
+        );
+        let emoji100 = "😀".repeat(100);
+        assert!(validate_danmaku_text(&emoji100).is_ok());
+        assert!(validate_danmaku_text(&"😀".repeat(101)).is_err());
+        // trim 后计数：前后空白不计入长度。
+        let padded = format!("  {ok100}  ");
+        assert!(validate_danmaku_text(&padded).is_ok());
+
+        assert_eq!(clamp_danmaku_at_ms(-10, 60_000), 0);
+        assert_eq!(clamp_danmaku_at_ms(5_000, 60_000), 5_000);
+        assert_eq!(clamp_danmaku_at_ms(99_000, 60_000), 60_000);
+        // 时长未知：仅保证非负。
+        assert_eq!(clamp_danmaku_at_ms(99_000, 0), 99_000);
+        assert_eq!(clamp_danmaku_at_ms(-1, 0), 0);
+    }
+
+    #[test]
+    fn plan_danmaku_send_validates_login_text_video_uid_and_builds_context() {
+        use mydouyin_api::web::WriteKind;
+
+        // 未登录：固定中文提示（优先于文本校验）。
+        assert_eq!(
+            plan_danmaku_send(false, Some("v1"), "u1", "", 0, 60_000).unwrap_err(),
+            MSG_DANMAKU_NEED_LOGIN.to_string()
+        );
+        assert_eq!(MSG_DANMAKU_NEED_LOGIN, "请先登录后发送弹幕");
+        assert_eq!(
+            plan_danmaku_send(false, Some("v1"), "u1", "hi", 0, 60_000).unwrap_err(),
+            "请先登录后发送弹幕".to_string()
+        );
+
+        // 已登录：文本空/超长。
+        assert_eq!(
+            plan_danmaku_send(true, Some("v1"), "u1", "  ", 0, 60_000).unwrap_err(),
+            MSG_DANMAKU_EMPTY.to_string()
+        );
+        assert_eq!(
+            plan_danmaku_send(true, Some("v1"), "u1", &"字".repeat(101), 0, 60_000).unwrap_err(),
+            MSG_DANMAKU_TOO_LONG.to_string()
+        );
+        // 缺少视频 ID / 账号 UID。
+        assert_eq!(
+            plan_danmaku_send(true, None, "u1", "hi", 0, 60_000).unwrap_err(),
+            MSG_DANMAKU_NO_VIDEO.to_string()
+        );
+        assert_eq!(
+            plan_danmaku_send(true, Some("  "), "u1", "hi", 0, 60_000).unwrap_err(),
+            MSG_DANMAKU_NO_VIDEO.to_string()
+        );
+        assert_eq!(
+            plan_danmaku_send(true, Some("v1"), "   ", "hi", 0, 60_000).unwrap_err(),
+            MSG_DANMAKU_NO_UID.to_string()
+        );
+
+        // 成功：trim 文本、钳制 at_ms、构造 WriteContext::Danmaku 与写请求。
+        let (ctx, request) =
+            plan_danmaku_send(true, Some(" v1 "), " 42 ", " 前方高能😀 ", 99_000, 60_000).unwrap();
+        assert_eq!(
+            ctx,
+            WriteContext::Danmaku {
+                video_id: "v1".into(),
+                text: "前方高能😀".into(),
+                at_ms: 60_000,
+                uid: "42".into(),
+            }
+        );
+        assert_eq!(request.endpoint, "/aweme/v1/web/danmaku/post_v2/");
+        assert_eq!(request.kind, WriteKind::Danmaku);
+        assert_eq!(request.tries, 3);
+        assert_eq!(request.body, "");
+        assert!(request
+            .query
+            .contains("item_id=v1&offset_time=60000&text=%E5%89%8D%E6%96%B9%E9%AB%98%E8%83%BD%F0%9F%98%80&user_id=42&enter_from=video_detail&previous_page=video_detail"));
+
+        // 负数时间钳制到 0；时长未知保留正时间。
+        let (ctx, request) = plan_danmaku_send(true, Some("v1"), "42", "hi", -5, 60_000).unwrap();
+        assert!(matches!(ctx, WriteContext::Danmaku { at_ms: 0, .. }));
+        assert!(request.query.contains("offset_time=0&"));
+        let (ctx, request) = plan_danmaku_send(true, Some("v1"), "42", "hi", 1234, 0).unwrap();
+        assert!(matches!(ctx, WriteContext::Danmaku { at_ms: 1234, .. }));
+        assert!(request.query.contains("offset_time=1234&"));
+    }
+
+    #[test]
+    fn danmaku_write_context_is_ignored_by_interaction_apply_and_rollback() {
+        // 弹幕成功/失败不触碰互动快照：apply_interaction_success 返回 Ok 且不改字段，
+        // rollback_interaction 返回 false；失败路径不会污染互动状态。
+        let mut snapshot = InteractionSnapshot {
+            aweme_id: "v1".into(),
+            liked: true,
+            like_count: 7,
+            saved: false,
+            follow_status: 1,
+        };
+        let before = snapshot.clone();
+        let ctx = WriteContext::Danmaku {
+            video_id: "v1".into(),
+            text: "hi".into(),
+            at_ms: 100,
+            uid: "42".into(),
+        };
+        let reply = WriteReply {
+            http: 200,
+            code: Some(0),
+            text: "{\"status_code\":0}".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            apply_interaction_success(&mut snapshot, &ctx, &reply),
+            Ok(())
+        );
+        assert_eq!(snapshot, before);
+        assert!(!rollback_interaction(&mut snapshot, &ctx));
+        assert_eq!(snapshot, before);
+
+        // 弹幕验证续接策略同通用写：Passport / Captcha 均自动续接重发一次。
+        use crate::verify::{should_auto_resend, VerifyKind};
+        use mydouyin_api::web::WriteKind;
+        assert!(should_auto_resend(VerifyKind::Passport, WriteKind::Danmaku));
+        assert!(should_auto_resend(VerifyKind::Captcha, WriteKind::Danmaku));
     }
 }

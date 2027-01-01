@@ -20,6 +20,8 @@ pub struct Settings {
     pub loop_one: bool,
     pub volume: f32,
     pub muted: bool,
+    /// 是否显示/拉取弹幕（默认开启）。
+    pub danmaku_enabled: bool,
 }
 
 impl Default for Settings {
@@ -34,6 +36,7 @@ impl Default for Settings {
             loop_one: false,
             volume: 0.8,
             muted: false,
+            danmaku_enabled: true,
         }
     }
 }
@@ -143,6 +146,7 @@ mod tests {
         assert!(!s.loop_one);
         assert_eq!(s.volume, 0.8);
         assert!(!s.muted);
+        assert!(s.danmaku_enabled);
         assert_eq!(s, s.normalized());
     }
 
@@ -224,6 +228,7 @@ mod tests {
         assert_eq!(s.volume, 0.5);
         assert_eq!(s.default_rate, 1.0);
         assert!(s.skip_live);
+        assert!(s.danmaku_enabled);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

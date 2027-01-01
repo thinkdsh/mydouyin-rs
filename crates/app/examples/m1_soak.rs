@@ -309,6 +309,7 @@ fn run() -> Result<bool, String> {
                 | CoreEvent::CommentPublishState { .. }
                 | CoreEvent::CommentPublished { .. }
                 | CoreEvent::Image { .. }
+                | CoreEvent::Danmaku { .. }
                 | CoreEvent::PlaybackState { .. } => {}
             },
             Err(RecvTimeoutError::Timeout) => {}

@@ -1,0 +1,6 @@
+[package]
+name = "mydouyin-web"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

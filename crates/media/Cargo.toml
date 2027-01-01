@@ -1,0 +1,6 @@
+[package]
+name = "mydouyin-media"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

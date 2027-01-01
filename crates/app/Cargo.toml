@@ -1,0 +1,15 @@
+[package]
+name = "mydouyin-app"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "mydouyin-rs"
+path = "src/main.rs"
+
+[dependencies]
+mydouyin-core = { path = "../core" }
+mydouyin-ui = { path = "../ui" }
+mydouyin-api = { path = "../api" }
+mydouyin-media = { path = "../media" }
+mydouyin-web = { path = "../web" }

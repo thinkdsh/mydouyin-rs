@@ -1,0 +1,6 @@
+[package]
+name = "mydouyin-ui"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

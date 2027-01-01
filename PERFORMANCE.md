@@ -24,19 +24,19 @@
 | --- | --- | --- | --- | --- |
 | 冷启动（双击 → 主界面可交互） | ≤ 2.0s（不含首次创建 WebView2 登录页） | **未测（待人工确认）**。可参考的程序侧时间：全新配置目录 release `m1_soak` 中 `CoreHandle::spawn` → 首个 `VideoStarted` = **4.3s**（含匿名 ttwid 注册、推荐流拉取、打开解码器、首帧解码，无 UI）；UI 壳窗口创建早于首帧，但“可交互”时刻未用秒表/打点记录 | `docs/spikes/m1-report.md` §7.1；人工命令见 §4 | 待人工确认 |
 | 空闲内存（未播放/暂停时工作集） | ≤ 150 MB | **未测（待人工确认）**。当前应用启动即自动播放（`CoreHandle::spawn` 自动拉流起播），无可观测的“未播放/暂停”空闲态；需在暂停态或后续打点采样 | 人工命令见 §4 | 待人工确认 |
-| 1080p 硬解工作集峰值 | ≤ 400 MB | `bench_decode`（1080p `1924x1080` 硬解 + 转换 + 回环代理，无音频/UI）：**184.1–188.1 MB**（Task 6 3 轮：188.0 / 184.1 / 188.1 MB；Task 1b 11 轮：184–188 MB）。`m1_soak` 1 分钟冒烟（core + 音频 + 预取，素材 720P/540P，无 UI）：**峰值 266.2 MB**，结束释放后 143.8 MB | `docs/spikes/m1-perf.md` §4/§8.3/§9；`docs/spikes/m1-report.md` §7.1 | 已测路径达标（1080p 素材 + UI 同跑峰值待 30 分钟长跑/人工确认） |
+| 1080p 硬解工作集峰值 | ≤ 400 MB | `bench_decode`（1080p `1924x1080` 硬解 + 转换 + 回环代理，无音频/UI）：**184.1–188.1 MB**（Task 6 3 轮：188.0 / 184.1 / 188.1 MB；Task 1b 11 轮：184–188 MB）。`m1_soak` 1 分钟冒烟峰值 **266.2 MB**；30 分钟 soak（core + 音频 + 预热，素材 720P/540P，无 UI）峰值 **312.5 MB**、结束释放后 138.3 MB | `docs/spikes/m1-perf.md` §4/§8.3/§9；`docs/spikes/m1-report.md` §7.1/§7.1b | 已测路径达标（1080p 素材 + UI 同跑峰值仍待人工确认） |
 | 1080p30 H.264 硬解平均 CPU 占用 | ≤ 8%（参考机 i5-8250U 及以上） | `bench_decode` 1080p（`--frames 300`）：Task 6 3 轮 `cpu_total_pct` = **4.30 / 4.16 / 3.61%**（单核 68.8 / 66.5 / 57.8%，16 逻辑核）；Task 1b 11 轮 = 3.24–5.30%。按单核占用折算 8 线程参考机约 7.2–8.6%（换算值，**未在 i5-8250U 实测**）。`m1_soak` 1 分钟（无 UI，含音频/网络，720P/540P）`cpu_total_pct_avg` = **1.40%** | `docs/spikes/m1-perf.md` §8.3/§9；`docs/spikes/m1-report.md` §7.1 | 本机达标；参考机实测待确认；UI 播放态 CPU 未单独测量（待人工/后续打点） |
-| 1080p30 连续播放 30 分钟无掉帧/卡顿/花屏/崩溃 | 30 分钟稳定 | **待执行（controller 长跑）**。1 分钟冒烟已 **PASS**：`elapsed_s=60.0 frames=1677 switches=5 errors=0 cpu_total_pct_avg=1.40 working_set_mb_peak=266.2 working_set_mb_end=143.8 result=PASS`，漂移 `delta=-28.8MB`（阈值 +50MB）；素材为当次推荐流 720P/540P（智能档），非强制 1080p | `docs/spikes/m1-report.md` §7.1；长跑命令见 §4 | 待执行（controller 长跑） |
-| 已预取切视频首帧延迟 | ≤ 300 ms | 1 分钟冒烟 4 次 `Next` 全部命中预热：`switch_ms=5,4,6,5`（`warm=true`，`warm_age_ms=5705/9936/9745/9811`）→ **mean 5.0 ms，max 6 ms（n=4）**；P95 样本不足，待 30 分钟长跑 stderr 统计 | `docs/spikes/m1-report.md` §7.1（stderr 日志） | 1 分钟冒烟达标迹象（n=4）；30 分钟统计待执行 |
-| 未预取切视频首帧延迟 | ≤ 1.5 s（20Mbps 网络） | **冒烟中无 `warm=false` 样本**（4 次 `Next` 均命中预热）→ 待 30 分钟长跑或关闭预取后人工测量 | 长跑命令见 §4；stderr 中 `switch_ms=... warm=false first_frame_ms=...` | 待执行 / 待人工确认 |
+| 1080p30 连续播放 30 分钟无掉帧/卡顿/花屏/崩溃 | 30 分钟稳定 | 30 分钟连续刷流 soak **PASS**：`elapsed_s=1800.0 frames=53133 switches=163 errors=0 cpu_total_pct_avg=1.72 working_set_mb_peak=312.5 working_set_mb_end=138.3 result=PASS`，漂移 `delta=-21.9MB`（阈值 +50MB）；日志 18 条 `video_started` 均 `hardware=true has_audio=true`（720P 12 / 540P 6，智能档）。注意：本次素材为智能档 720P/540P，**未强制 1080P**；“1080p 硬解连续 30 分钟”本身仅由 1080p 基准 300 帧（10s）覆盖，仍待人工/后续强制 1080P 长跑 | `docs/spikes/m1-report.md` §7.1/§7.1b | 30 分钟连续刷流稳定：PASS；强制 1080P 30 分钟：待确认 |
+| 已预取切视频首帧延迟 | ≤ 300 ms | 30 分钟 soak 预热命中样本 **n=156**：`switch_ms` mean **7.41 ms**、median 7 ms、P95 **11 ms**、max **19 ms**（另 1 分钟冒烟 n=4 为 4–6 ms） | `docs/spikes/m1-report.md` §7.1/§7.1b | 达标（远低于 300ms） |
+| 未预取切视频首帧延迟 | ≤ 1.5 s（20Mbps 网络） | 30 分钟 soak 冷切换样本 **n=2**：`switch_ms=1386/2855ms`，`first_frame_ms=678/1644ms`（mean 1161ms，max **1644ms > 1500ms**）；样本不足且 1/2 样本超标 | `docs/spikes/m1-report.md` §7.1b | 未稳定达标（小样本，待关闭预取人工复测与后续优化） |
 | 安装包体积 | ≤ 25 MB | 未产出安装包（M1 不含打包）；`target/release/mydouyin-rs.exe` 约 22.4 MB（Task 5 实测 22,364,672 字节） | Task 5 报告 / `mydouyin-rs.exe` 大小 | 未测（M4 打包范围） |
 | 连续 2 小时混合操作稳定 | 无崩溃、无内存持续增长 | **待执行（M4 范围；M1 仅 30 分钟推荐流 soak）** | — | 待执行 |
 
 ### 2.1 说明与口径
 
 - `bench_decode` 只测“MF 硬解 → DXGI 回读 → NV12→RGBA 转换”并含进程内回环代理下载，不启动音频线程与 egui 窗口，因此 CPU/工作集不含 UI 渲染与音频。
-- `m1_soak` 运行 `CoreHandle`（core 编排 + 预热 Player + 当前 Player + 回环代理 + 音频线程）但不创建 egui 窗口，素材为推荐流默认“智能”档（本次为 720P/540P），不是 UI 播放态也不是强制 1080p。
-- 因此“1080p + 音频 + 完整 UI 渲染”的端到端 CPU/内存指标仍以 30 分钟 soak（后续可加 `--quality 1080P` 设置）与人工实测为准，本表未将其写成达标。
+- `m1_soak` 运行 `CoreHandle`（core 编排 + 预热 Player + 当前 Player + 回环代理 + 音频线程）但不创建 egui 窗口，素材为推荐流默认“智能”档（1 分钟与 30 分钟均为 720P/540P），不是 UI 播放态也不是强制 1080p。
+- 因此“1080p + 音频 + 完整 UI 渲染”的端到端 CPU/内存指标仍待人工实测或后续给 soak 增加 `--quality 1080P` 后强制 1080P 长跑，本表未将其写成达标。
 - 所用 1080p 测试地址来自 feed 响应的 `normal_1080_0` 档（Task 1 起即如此），完整签名查询串未写入仓库/日志。
 
 ## 3. 复现命令
@@ -56,10 +56,11 @@ cargo run --release -q -p mydouyin-app --example m1_soak -- \
   --config-dir "$TEMP/mydouyin-m1-soak-smoke" --minutes 1 --log "$TEMP/m1_soak_smoke.log"
 # 切换延迟统计来自 core 写入 stderr 的 switch_ms 行（可重定向 stderr 收集）
 
-# 完整 30 分钟 soak（待执行：controller 长跑）
-cargo run --release -q -p mydouyin-app --example m1_soak -- \
-  --minutes 30 --log "$TEMP/m1_soak_30m.log" 2> "$TEMP/m1_soak_30m.stderr.log"
-grep -o 'switch_ms=[0-9]*' "$TEMP/m1_soak_30m.stderr.log"
+# 完整 30 分钟 soak（已执行，2027-01-01，result=PASS；使用 release 二进制 + 全新配置目录）
+rm -rf "$TEMP/mydouyin-m1-soak30"
+./target/release/examples/m1_soak.exe --config-dir "$TEMP/mydouyin-m1-soak30" \
+  --minutes 30 --log "$TEMP/m1_soak_30m.log" > "$TEMP/m1_soak_30m.out" 2>&1
+tail -3 "$TEMP/m1_soak_30m.out"   # soak summary + EXIT=0
 ```
 
 ## 4. 待人工确认清单（未验证项，不写成通过）
@@ -68,5 +69,5 @@ grep -o 'switch_ms=[0-9]*' "$TEMP/m1_soak_30m.stderr.log"
 2. **空闲内存 ≤ 150 MB**：启动后暂停播放（Space），在任务管理器/`Get-Process mydouyin-rs | Select-Object WorkingSet64` 记录工作集；M1 当前启动即自动播放，暂停态采样由人工执行。
 3. **UI 播放态 1080p CPU 与工作集**：设置清晰度偏好 `1080P`，任务管理器观察平均 CPU 与内存峰值（与上表 `bench_decode`/`m1_soak` 口径区分）。
 4. **未预取切视频首帧**：设置面板关闭“预取”，连续点“下一条”，感受/记录首帧延迟（或查看 stderr `switch_ms=... warm=false first_frame_ms=...`）。
-5. **30 分钟连续刷流稳定性**：执行 §3 的 30 分钟 soak 命令，记录最终 `soak summary` 与 `switch_ms` 统计（`待执行（controller 长跑）`）。
+5. **30 分钟连续刷流稳定性**：已由 controller 执行完成并 PASS（statistics 见 §2 与 `docs/spikes/m1-report.md` §7.1b）；仍待人工补测 **强制 1080P（设置清晰度偏好 1080P）30 分钟**。
 6. **完整 UI 交互验收**（有声、点击控件、全屏/小窗、历史续播跨重启等）见 `docs/spikes/m1-report.md` §8 的 `待人工确认` 清单。

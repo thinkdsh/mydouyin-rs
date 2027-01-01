@@ -11,3 +11,4 @@ pub mod paths;
 pub mod runtime;
 pub mod settings;
 pub mod update;
+pub mod write;

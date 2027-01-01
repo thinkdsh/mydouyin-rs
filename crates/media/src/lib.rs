@@ -5,3 +5,5 @@
 
 #[cfg(windows)]
 pub mod mf;
+
+pub mod proxy;

@@ -47,9 +47,9 @@ pub struct FeedItem {
     pub aweme_type: i64,
     /// 作者关注状态（0 未关注 / 1 已关注 / 2 互关）。
     pub follow_status: i64,
-    /// 当前账号是否已点赞（`digged == 1`）。
+    /// 当前账号是否已点赞（`user_digged == 1`，兼容旧字段 `digged`）。
     pub liked: bool,
-    /// 当前账号是否已收藏（`saved == 1`）。
+    /// 当前账号是否已收藏（`collect_stat == 1`，兼容旧字段 `saved`）。
     pub saved: bool,
 }
 
@@ -347,9 +347,38 @@ fn string_or_number(v: Option<&Value>) -> String {
     }
 }
 
-/// 互动标记：字段等于数字 1 视为 true（缺失 → false）。
-fn flag_is_one(v: Option<&Value>) -> bool {
-    v.and_then(Value::as_i64) == Some(1)
+/// 互动标记：1 / true / "1" / "true" 视为 true（缺失/其它 → false）。
+///
+/// 抖音真实字段为数字 0/1，这里兼容布尔与字符串形式。
+fn flag_is_truthy(v: Option<&Value>) -> bool {
+    match v {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_i64() == Some(1) || n.as_f64() == Some(1.0),
+        Some(Value::String(s)) => {
+            let s = s.trim();
+            s == "1" || s.eq_ignore_ascii_case("true")
+        }
+        _ => false,
+    }
+}
+
+/// 互动标记解析：优先真实字段名，缺失/null 时回退旧字段名（向后兼容）。
+fn interaction_flag(a: &Value, key: &str, legacy: &str) -> bool {
+    let v = match a.get(key) {
+        Some(v) if !v.is_null() => Some(v),
+        _ => a.get(legacy),
+    };
+    flag_is_truthy(v)
+}
+
+/// 是否已点赞：`user_digged`（真实 feed/detail 字段），缺失回退 `digged`。
+fn parse_liked(a: &Value) -> bool {
+    interaction_flag(a, "user_digged", "digged")
+}
+
+/// 是否已收藏：`collect_stat`（真实 feed/detail 字段），缺失回退 `saved`。
+fn parse_saved(a: &Value) -> bool {
+    interaction_flag(a, "collect_stat", "saved")
 }
 
 fn parse_live_card(a: &Value, id: &str) -> FeedItem {
@@ -432,8 +461,8 @@ fn parse_live_card(a: &Value, id: &str) -> FeedItem {
             .pointer("/author/follow_status")
             .and_then(Value::as_i64)
             .unwrap_or(0),
-        liked: flag_is_one(a.get("digged")),
-        saved: flag_is_one(a.get("saved")),
+        liked: parse_liked(a),
+        saved: parse_saved(a),
     }
 }
 
@@ -501,8 +530,8 @@ pub fn parse_aweme(a: &Value) -> Option<FeedItem> {
             .pointer("/author/follow_status")
             .and_then(Value::as_i64)
             .unwrap_or(0),
-        liked: flag_is_one(a.get("digged")),
-        saved: flag_is_one(a.get("saved")),
+        liked: parse_liked(a),
+        saved: parse_saved(a),
     })
 }
 
@@ -762,12 +791,13 @@ mod tests {
 
     #[test]
     fn parses_interaction_fields() {
+        // 真实 feed/detail 字段名：user_digged / collect_stat。
         let a = json!({
             "aweme_id": "7372484719365098803",
             "aweme_type": 68,
             "desc": "图文互动字段",
-            "digged": 1,
-            "saved": 1,
+            "user_digged": 1,
+            "collect_stat": 1,
             "author": {
                 "nickname": "作者C",
                 "uid": "1234567890",
@@ -794,12 +824,12 @@ mod tests {
         assert_eq!(it.likes, 321);
         assert_eq!(it.comments, 7);
 
-        // author.uid 为数字时转字符串；digged/saved 非 1 视为未点赞/未收藏。
+        // author.uid 为数字时转字符串；user_digged/collect_stat 非 1 视为未点赞/未收藏。
         let b = json!({
             "aweme_id": "2",
             "aweme_type": 0,
-            "digged": 0,
-            "saved": 2,
+            "user_digged": 0,
+            "collect_stat": 2,
             "author": {"nickname": "作者D", "uid": 987654321i64, "follow_status": 1},
             "video": {
                 "play_addr": {"url_list": ["https://v3-dy.example/aweme/v1/play/?video_id=2"]}
@@ -825,6 +855,46 @@ mod tests {
         assert_eq!(it.author_sec_uid, "");
         assert_eq!(it.follow_status, 0);
         assert!(!it.liked);
+        assert!(!it.saved);
+
+        // 真实字段缺失时回退旧字段 digged/saved（向后兼容）。
+        let d = json!({
+            "aweme_id": "4",
+            "digged": 1,
+            "saved": 1,
+            "video": {
+                "play_addr": {"url_list": ["https://v3-dy.example/aweme/v1/play/?video_id=4"]}
+            }
+        });
+        let it = parse_aweme(&d).unwrap();
+        assert!(it.liked);
+        assert!(it.saved);
+
+        // 真实字段存在时优先于旧字段；接受 bool / 数字字符串形式的真值。
+        let e = json!({
+            "aweme_id": "5",
+            "user_digged": 0,
+            "digged": 1,
+            "collect_stat": "1",
+            "saved": 0,
+            "video": {
+                "play_addr": {"url_list": ["https://v3-dy.example/aweme/v1/play/?video_id=5"]}
+            }
+        });
+        let it = parse_aweme(&e).unwrap();
+        assert!(!it.liked);
+        assert!(it.saved);
+
+        let f = json!({
+            "aweme_id": "6",
+            "user_digged": true,
+            "collect_stat": false,
+            "video": {
+                "play_addr": {"url_list": ["https://v3-dy.example/aweme/v1/play/?video_id=6"]}
+            }
+        });
+        let it = parse_aweme(&f).unwrap();
+        assert!(it.liked);
         assert!(!it.saved);
     }
 

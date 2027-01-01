@@ -589,12 +589,23 @@ pub fn interaction_for_item(
     }
 }
 
-/// 把写成功应用到当前互动快照（仅当 `ctx` 对应同一 `aweme_id` 时改状态）。
+/// 关注乐观值：期望关注 → 1，期望取消 → 0。
+fn optimistic_follow_status(desired: bool) -> i64 {
+    if desired {
+        1
+    } else {
+        0
+    }
+}
+
+/// 把写成功应用到当前互动快照（字段级：仅当 `ctx` 对应同一 `aweme_id` 且当前字段
+/// 仍等于该操作产生的乐观期望时才应用，避免并发兄弟操作互相覆盖）。
 ///
-/// - Like：保持 `liked = desired`，`like_count` 按 `before → desired` 调整；
-/// - Collect：`saved = desired`；
-/// - Follow：校验回复 `follow_status` 与 `desired` 一致后更新，否则返回中文错误原因
-///   （调用方负责回滚乐观状态并提示）。
+/// - Like：仅当 `liked == desired` 且 `like_count` 仍为乐观计数时应用（保持
+///   `liked = desired`、`like_count` 按 `before → desired`）；
+/// - Collect：仅当 `saved == desired` 时保持 `saved = desired`；
+/// - Follow：校验回复 `follow_status` 与 `desired` 一致后，仅当当前仍为乐观
+///   `1|0` 时更新，否则返回中文错误原因（调用方负责回滚乐观状态并提示）。
 pub fn apply_interaction_success(
     current: &mut InteractionSnapshot,
     ctx: &WriteContext,
@@ -607,15 +618,18 @@ pub fn apply_interaction_success(
             before,
         } => {
             if current.aweme_id == *aweme_id {
-                current.liked = *desired;
-                current.like_count = toggled_like_count(before.liked, before.like_count, *desired);
+                let expected = toggled_like_count(before.liked, before.like_count, *desired);
+                if current.liked == *desired && current.like_count == expected {
+                    current.liked = *desired;
+                    current.like_count = expected;
+                }
             }
             Ok(())
         }
         WriteContext::Collect {
             aweme_id, desired, ..
         } => {
-            if current.aweme_id == *aweme_id {
+            if current.aweme_id == *aweme_id && current.saved == *desired {
                 current.saved = *desired;
             }
             Ok(())
@@ -624,7 +638,9 @@ pub fn apply_interaction_success(
             aweme_id, desired, ..
         } => {
             let status = validate_follow_reply(reply, *desired)?;
-            if current.aweme_id == *aweme_id {
+            if current.aweme_id == *aweme_id
+                && current.follow_status == optimistic_follow_status(*desired)
+            {
                 current.follow_status = status;
             }
             Ok(())
@@ -633,17 +649,59 @@ pub fn apply_interaction_success(
     }
 }
 
-/// 互动写失败/验证失败回滚：仅当 snapshot 仍对应 `before` 的视频时整体恢复 `before`。
-/// 返回是否发生回滚。
-pub fn rollback_interaction(
-    current: &mut InteractionSnapshot,
-    before: &InteractionSnapshot,
-) -> bool {
-    if current.aweme_id != before.aweme_id {
-        return false;
+/// 互动写失败/验证失败回滚（字段级）：仅当 snapshot 仍对应同一视频且该操作拥有的
+/// 字段仍等于乐观期望值时，才回滚到 `before` 的对应字段；其它字段（包括并发的
+/// 点赞/收藏/关注结果）不被覆盖。返回是否发生回滚。
+///
+/// - Like：`liked` 与 `like_count`；
+/// - Collect：`saved`；
+/// - Follow：`follow_status`。
+pub fn rollback_interaction(current: &mut InteractionSnapshot, ctx: &WriteContext) -> bool {
+    match ctx {
+        WriteContext::Like {
+            aweme_id,
+            desired,
+            before,
+        } => {
+            if current.aweme_id != *aweme_id {
+                return false;
+            }
+            let expected = toggled_like_count(before.liked, before.like_count, *desired);
+            if current.liked != *desired || current.like_count != expected {
+                return false;
+            }
+            current.liked = before.liked;
+            current.like_count = before.like_count;
+            true
+        }
+        WriteContext::Collect {
+            aweme_id,
+            desired,
+            before,
+            ..
+        } => {
+            if current.aweme_id != *aweme_id || current.saved != *desired {
+                return false;
+            }
+            current.saved = before.saved;
+            true
+        }
+        WriteContext::Follow {
+            aweme_id,
+            desired,
+            before,
+            ..
+        } => {
+            if current.aweme_id != *aweme_id
+                || current.follow_status != optimistic_follow_status(*desired)
+            {
+                return false;
+            }
+            current.follow_status = before.follow_status;
+            true
+        }
+        _ => false,
     }
-    *current = before.clone();
-    true
 }
 
 /// 读取验证启动守卫（纯逻辑，可离线单测）：返回 Err(固定中文提示)。
@@ -2636,18 +2694,12 @@ impl CoreState {
         }
     }
 
-    /// 写失败/验证未完成/Unconfirmed/账号切换时的互动状态回滚。
+    /// 写失败/验证未完成/Unconfirmed/账号切换时的互动状态回滚（字段级）。
     fn rollback_write_context(&mut self, ctx: &WriteContext) {
-        let before = match ctx {
-            WriteContext::Like { before, .. }
-            | WriteContext::Collect { before, .. }
-            | WriteContext::Follow { before, .. } => before,
-            _ => return,
-        };
         let Some(mut current) = self.interaction.clone() else {
             return;
         };
-        if rollback_interaction(&mut current, before) {
+        if rollback_interaction(&mut current, ctx) {
             self.interaction = Some(current);
             self.emit_interaction();
         }
@@ -5316,12 +5368,15 @@ mod tests {
         );
         assert_eq!(current.follow_status, 2);
 
-        // 期望关注但回复 follow_status=0：校验失败 → 回滚 before。
-        let mut current = snap("v1", false, false, 1, 10);
+        // 期望关注但回复 follow_status=0：校验失败 → 仅回滚 follow_status，
+        // 其它字段（如并发收藏成功）保持不变。
+        let mut current = snap("v1", false, true, 1, 10);
         let err = apply_interaction_success(&mut current, &ctx, &follow_reply(0)).unwrap_err();
         assert_eq!(err, "抖音未更新关注状态");
-        assert!(rollback_interaction(&mut current, &before));
-        assert_eq!(current, before);
+        // 校验失败本身不改状态。
+        assert_eq!(current, snap("v1", false, true, 1, 10));
+        assert!(rollback_interaction(&mut current, &ctx));
+        assert_eq!(current, snap("v1", false, true, 0, 10));
 
         // 非法/缺失 follow_status 均校验失败。
         let mut current = snap("v1", false, false, 1, 10);
@@ -5359,16 +5414,28 @@ mod tests {
     }
 
     #[test]
-    fn rollback_restores_before_and_ignores_other_video() {
+    fn rollback_restores_owned_fields_and_ignores_other_video() {
         let before = snap("v1", false, false, 0, 10);
-        let mut current = snap("v1", true, true, 1, 11);
-        assert!(rollback_interaction(&mut current, &before));
-        assert_eq!(current, before);
+        let like_ctx = WriteContext::Like {
+            aweme_id: "v1".into(),
+            desired: true,
+            before: before.clone(),
+        };
+
+        // 字段级回滚：仅恢复 liked/like_count，不覆盖并发收藏/关注字段。
+        let mut current = snap("v1", true, true, 2, 11);
+        assert!(rollback_interaction(&mut current, &like_ctx));
+        assert_eq!(current, snap("v1", false, true, 2, 10));
 
         // 已切换视频：不回滚当前快照。
         let mut other = snap("v2", true, false, 1, 3);
-        assert!(!rollback_interaction(&mut other, &before));
+        assert!(!rollback_interaction(&mut other, &like_ctx));
         assert_eq!(other, snap("v2", true, false, 1, 3));
+
+        // 当前字段已被兄弟操作改写（不再等于乐观期望）：不回滚。
+        let mut stale = snap("v1", false, false, 0, 10);
+        assert!(!rollback_interaction(&mut stale, &like_ctx));
+        assert_eq!(stale, snap("v1", false, false, 0, 10));
 
         // Unconfirmed 视为失败（不改状态、不乐观成功），由回滚路径恢复 before。
         let unconfirmed =
@@ -5376,8 +5443,131 @@ mod tests {
         let msg = crate::verify::write_failure_message(&unconfirmed);
         assert_eq!(msg, crate::write::MSG_WRITE_UNCONFIRMED);
         let mut current = snap("v1", true, false, 0, 11);
-        assert!(rollback_interaction(&mut current, &before));
-        assert_eq!(current, before);
+        assert!(rollback_interaction(&mut current, &like_ctx));
+        assert_eq!(current, snap("v1", false, false, 0, 10));
+    }
+
+    #[test]
+    fn collect_success_then_like_rollback_keeps_saved() {
+        let initial = snap("v1", false, false, 0, 10);
+        let reply = WriteReply::default();
+
+        // 1. 先收藏：乐观 saved=true 后写成功。
+        let collect_ctx = WriteContext::Collect {
+            aweme_id: "v1".into(),
+            aweme_type: 0,
+            desired: true,
+            before: initial.clone(),
+        };
+        let (mut current, _) = optimistic_interaction(&initial, InteractionToggle::Collect);
+        assert_eq!(
+            apply_interaction_success(&mut current, &collect_ctx, &reply),
+            Ok(())
+        );
+        assert_eq!(current, snap("v1", false, true, 0, 10));
+
+        // 2. 再点赞：乐观 liked=true/count=11 后写失败回滚。
+        let like_ctx = WriteContext::Like {
+            aweme_id: "v1".into(),
+            desired: true,
+            before: current.clone(),
+        };
+        let (next, _) = optimistic_interaction(&current, InteractionToggle::Like);
+        current = next;
+        assert_eq!(current, snap("v1", true, true, 0, 11));
+        assert!(rollback_interaction(&mut current, &like_ctx));
+
+        // 点赞回滚只恢复 liked/like_count；已成功收藏的 saved 保持 true。
+        assert_eq!(current, snap("v1", false, true, 0, 10));
+    }
+
+    #[test]
+    fn like_success_then_collect_rollback_keeps_like() {
+        let initial = snap("v1", false, false, 0, 10);
+        let reply = WriteReply::default();
+
+        // 1. 先点赞：乐观 liked=true/count=11 后写成功。
+        let like_ctx = WriteContext::Like {
+            aweme_id: "v1".into(),
+            desired: true,
+            before: initial.clone(),
+        };
+        let (mut current, _) = optimistic_interaction(&initial, InteractionToggle::Like);
+        assert_eq!(
+            apply_interaction_success(&mut current, &like_ctx, &reply),
+            Ok(())
+        );
+        assert_eq!(current, snap("v1", true, false, 0, 11));
+
+        // 2. 再收藏：乐观 saved=true 后写失败回滚。
+        let collect_ctx = WriteContext::Collect {
+            aweme_id: "v1".into(),
+            aweme_type: 0,
+            desired: true,
+            before: current.clone(),
+        };
+        let (next, _) = optimistic_interaction(&current, InteractionToggle::Collect);
+        current = next;
+        assert_eq!(current, snap("v1", true, true, 0, 11));
+        assert!(rollback_interaction(&mut current, &collect_ctx));
+
+        // 收藏回滚只恢复 saved；已成功点赞的 liked/like_count 保持不变。
+        assert_eq!(current, snap("v1", true, false, 0, 11));
+    }
+
+    #[test]
+    fn stale_success_is_skipped_when_current_field_changed() {
+        let before = snap("v1", false, false, 0, 10);
+        let reply = WriteReply::default();
+
+        // Like：期望点赞，但当前已被后续操作改回未点赞（计数回落）→ 跳过不覆盖。
+        let like_ctx = WriteContext::Like {
+            aweme_id: "v1".into(),
+            desired: true,
+            before: before.clone(),
+        };
+        let mut current = snap("v1", false, false, 0, 10);
+        assert_eq!(
+            apply_interaction_success(&mut current, &like_ctx, &reply),
+            Ok(())
+        );
+        assert_eq!(current, snap("v1", false, false, 0, 10));
+
+        // Like：liked 等于 desired 但计数已被改变 → 同样跳过。
+        let mut current = snap("v1", true, true, 0, 99);
+        assert_eq!(
+            apply_interaction_success(&mut current, &like_ctx, &reply),
+            Ok(())
+        );
+        assert_eq!(current, snap("v1", true, true, 0, 99));
+
+        // Collect：期望收藏但当前仍为未收藏 → 跳过。
+        let collect_ctx = WriteContext::Collect {
+            aweme_id: "v1".into(),
+            aweme_type: 0,
+            desired: true,
+            before: before.clone(),
+        };
+        let mut current = snap("v1", false, false, 0, 10);
+        assert_eq!(
+            apply_interaction_success(&mut current, &collect_ctx, &reply),
+            Ok(())
+        );
+        assert_eq!(current, snap("v1", false, false, 0, 10));
+
+        // Follow：期望关注但当前已被后续操作改成未关注 → 跳过（回复合法也不覆盖）。
+        let follow_ctx = WriteContext::Follow {
+            aweme_id: "v1".into(),
+            author_uid: "u1".into(),
+            desired: true,
+            before: before.clone(),
+        };
+        let mut current = snap("v1", false, false, 0, 10);
+        assert_eq!(
+            apply_interaction_success(&mut current, &follow_ctx, &follow_reply(2)),
+            Ok(())
+        );
+        assert_eq!(current, snap("v1", false, false, 0, 10));
     }
 
     #[test]

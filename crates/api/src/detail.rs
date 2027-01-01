@@ -74,6 +74,27 @@ mod tests {
     }
 
     #[test]
+    fn detail_parses_interaction_fields_via_parse_aweme() {
+        let body = json!({
+            "status_code": 0,
+            "aweme_detail": {
+                "aweme_id": "7",
+                "user_digged": 1,
+                "collect_stat": 1,
+                "author": {"nickname": "作者B", "uid": "42", "follow_status": 1},
+                "video": {
+                    "play_addr": {"url_list": ["https://v3-dy.example/aweme/v1/play/?video_id=7"]}
+                }
+            }
+        });
+        let item = parse_detail(body.to_string().as_bytes()).unwrap();
+        assert!(item.liked);
+        assert!(item.saved);
+        assert_eq!(item.author_uid, "42");
+        assert_eq!(item.follow_status, 1);
+    }
+
+    #[test]
     fn nonzero_status_code_returns_status_code_error() {
         let body = br#"{"status_code":8,"aweme_detail":{"aweme_id":"1"}}"#;
         let err = parse_detail(body).unwrap_err();

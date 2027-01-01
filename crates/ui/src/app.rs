@@ -37,6 +37,8 @@ const NORMAL_SIZE: [f32; 2] = [1280.0, 800.0];
 const BOTTOM_HOVER_PX: f32 = 96.0;
 /// 退出时留给 core 线程持久化进度/设置的宽限时间。
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(250);
+/// 验证模态标题（不包含具体场景/URL）。
+pub const VERIFY_MODAL_TITLE: &str = "抖音要求验证，请在弹出的窗口完成验证";
 
 /// 当前播放视频的展示元信息（来自 `CoreEvent::VideoStarted`）。
 #[derive(Debug, Clone)]
@@ -72,6 +74,11 @@ pub struct MydouyinApp {
     login_busy: bool,
     login_message: Option<String>,
     import_text: String,
+    /// 验证提示：进行中显示不可关闭模态；结束后显示可关闭横幅。
+    verify_active: bool,
+    verify_hint: Option<String>,
+    verify_scene: Option<String>,
+    verify_message: Option<String>,
     fullscreen: bool,
     mini_mode: bool,
     clear_screen: bool,
@@ -118,6 +125,10 @@ impl MydouyinApp {
             login_busy: false,
             login_message: None,
             import_text: String::new(),
+            verify_active: false,
+            verify_hint: None,
+            verify_scene: None,
+            verify_message: None,
             fullscreen: false,
             mini_mode: false,
             clear_screen: false,
@@ -217,6 +228,24 @@ impl MydouyinApp {
                     self.login_busy = busy;
                     self.login_message = message;
                 }
+                CoreEvent::VerifyRequired {
+                    kind: _,
+                    scene,
+                    hint,
+                } => {
+                    self.verify_active = true;
+                    self.verify_scene = Some(scene);
+                    self.verify_hint = Some(hint.clone());
+                    self.verify_message = Some(hint);
+                }
+                CoreEvent::VerifyState { active, message } => {
+                    self.verify_active = active;
+                    self.verify_message = message;
+                    if !active {
+                        self.verify_hint = None;
+                        self.verify_scene = None;
+                    }
+                }
                 CoreEvent::Error(msg) => self.error_banner = Some(msg),
             }
         }
@@ -280,6 +309,10 @@ impl MydouyinApp {
                 self.set_fullscreen(ctx, next);
             }
             ShortcutAction::Escape => {
+                // 验证进行中不可关闭模态，也不响应 Escape 关闭其他面板。
+                if self.verify_active {
+                    return;
+                }
                 if self.fullscreen {
                     self.set_fullscreen(ctx, false);
                 } else if self.show_import_dialog {
@@ -341,6 +374,8 @@ impl MydouyinApp {
             || self.show_import_dialog
             || self.login_busy
             || self.login_message.is_some()
+            || self.verify_active
+            || self.verify_message.is_some()
             || self.error_banner.is_some()
         {
             self.controls_visible = true;
@@ -357,6 +392,8 @@ impl MydouyinApp {
             && !self.show_import_dialog
             && !self.login_busy
             && self.login_message.is_none()
+            && !self.verify_active
+            && self.verify_message.is_none()
             && now.duration_since(self.last_activity) > OVERLAY_IDLE
         {
             self.controls_visible = false;
@@ -862,6 +899,50 @@ impl MydouyinApp {
         }
     }
 
+    fn show_verify_modal(&self, ctx: &egui::Context) {
+        if !self.verify_active {
+            return;
+        }
+        let lines = verify_modal_lines(self.verify_hint.as_deref(), self.verify_scene.as_deref());
+        egui::Modal::new(egui::Id::unique("verify_modal")).show(ctx, |ui| {
+            ui.set_max_width(420.0);
+            ui.heading(VERIFY_MODAL_TITLE);
+            for line in &lines {
+                ui.label(line);
+            }
+            ui.small("请在弹出的验证窗口中完成验证，完成后本提示会自动关闭。");
+        });
+    }
+
+    fn show_verify_banner(&mut self, ctx: &egui::Context) {
+        if self.verify_active {
+            return;
+        }
+        let Some(msg) = self.verify_message.clone() else {
+            return;
+        };
+        let mut close = false;
+        egui::Area::new(egui::Id::unique("verify_banner"))
+            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 52.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(egui::Color32::from_rgb(70, 60, 24))
+                    .inner_margin(egui::Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(&msg).color(egui::Color32::WHITE));
+                            if ui.button("关闭").clicked() {
+                                close = true;
+                            }
+                        });
+                    });
+            });
+        if close {
+            self.verify_message = None;
+        }
+    }
+
     fn show_error_banner(&mut self, ctx: &egui::Context) {
         let Some(msg) = self.error_banner.clone() else {
             return;
@@ -1006,14 +1087,28 @@ impl eframe::App for MydouyinApp {
             self.show_bottom_controls(&ctx, bar_w);
         }
         self.show_login_banner(&ctx);
+        self.show_verify_banner(&ctx);
         self.show_error_banner(&ctx);
         self.show_import_dialog_window(&ctx);
+        self.show_verify_modal(&ctx);
 
         // 7. 自动截图模式。
         self.handle_screenshot(&ctx);
 
         ctx.request_repaint_after(Duration::from_millis(16));
     }
+}
+
+/// 验证模态正文（hint + 可选场景）；纯映射便于单测。
+fn verify_modal_lines(hint: Option<&str>, scene: Option<&str>) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(h) = hint.map(str::trim).filter(|s| !s.is_empty()) {
+        lines.push(h.to_string());
+    }
+    if let Some(s) = scene.map(str::trim).filter(|s| !s.is_empty()) {
+        lines.push(format!("验证场景：{s}"));
+    }
+    lines
 }
 
 fn image_stats(img: &egui::ColorImage) -> (f32, f32) {
@@ -1058,6 +1153,23 @@ fn save_png(path: &Path, img: &egui::ColorImage) -> Result<(), Box<dyn std::erro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verify_modal_lines_include_hint_and_scene() {
+        assert!(VERIFY_MODAL_TITLE.contains("抖音要求验证"));
+        assert_eq!(
+            verify_modal_lines(Some("请完成验证"), Some("/aweme/v1/web/commit/item/digg/")),
+            vec![
+                "请完成验证".to_string(),
+                "验证场景：/aweme/v1/web/commit/item/digg/".to_string(),
+            ]
+        );
+        assert_eq!(verify_modal_lines(None, Some("  ")), Vec::<String>::new());
+        assert_eq!(
+            verify_modal_lines(Some(" hint "), None),
+            vec!["hint".to_string()]
+        );
+    }
 
     #[test]
     fn image_stats_detects_black_and_colored_images() {

@@ -298,6 +298,8 @@ fn run() -> Result<bool, String> {
                 | CoreEvent::History(_)
                 | CoreEvent::Accounts { .. }
                 | CoreEvent::LoginState { .. }
+                | CoreEvent::VerifyRequired { .. }
+                | CoreEvent::VerifyState { .. }
                 | CoreEvent::PlaybackState { .. } => {}
             },
             Err(RecvTimeoutError::Timeout) => {}

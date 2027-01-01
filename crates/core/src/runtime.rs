@@ -6,7 +6,7 @@
 //! [`DouyinClient::new`](mydouyin_api::client::DouyinClient::new) 或 [`Player`]），
 //! 结果经内部 mpsc 回传 core 线程。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
@@ -18,16 +18,25 @@ use mydouyin_api::auth::SelfProfile;
 use mydouyin_api::client::DouyinClient;
 use mydouyin_api::feed::{parse_feed, FeedItem, FEED_PATH};
 use mydouyin_api::http::{ApiError, DEFAULT_PROFILE};
+use mydouyin_api::web::{WebPage, WriteReply, WriteRequest};
 use mydouyin_media::mf::VideoFrame;
 use mydouyin_media::player::{Player, PlayerCommand, PlayerEvent, PlayerMeta, PlayerOptions};
 use mydouyin_media::proxy::MediaProxy;
 use mydouyin_web::login::login_interactive;
+use mydouyin_web::write_page::WritePageHost;
 use mydouyin_web::WebError;
 
 use crate::accounts::{Account, AccountStore, Accounts};
 use crate::cookies::{self, Cookie};
 use crate::history::{resume_position_ms, HistoryEntry, HistoryStore};
 use crate::settings::Settings;
+use crate::verify::{
+    cookies_from_pairs, fetch_read_json_bytes as page_json_bytes, read_via_page,
+    run_verification_cancellable, sync_web_cookies, verify_hint, verify_terminal_transition,
+    write_failure_message, VerificationRequest, VerifyKind, VerifyOutcome, ON_PAGE_WINDOW,
+};
+pub use crate::verify::{CommentDraft, ImageAttachment, InteractionSnapshot, WriteContext};
+use crate::write::{send_write, PendingWrite, WriteFailure, WriteGate, DEFAULT_RETRY_DELAY};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
 const PROGRESS_SAVE_INTERVAL: Duration = Duration::from_secs(2);
@@ -57,6 +66,12 @@ const MSG_CHECK_FAILED: &str = "验证 Cookie 失败，请检查网络后重试"
 const MSG_STARTUP_INVALID: &str = "登录已失效，请重新登录或导入 Cookie";
 const MSG_SESSION_HINT: &str = "登录状态可能已失效，请重新登录或导入 Cookie";
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(180);
+/// 验证后续接重发的单次 JS 求值超时。
+const RESEND_TIMEOUT: Duration = Duration::from_secs(60);
+/// 验证等待期间新写请求的固定提示。
+const MSG_VERIFY_BUSY: &str = "正在等待验证完成";
+/// 未登录时写操作的固定提示。
+const MSG_WRITE_NEED_LOGIN: &str = "请先登录后再操作";
 
 /// 供 UI 展示的账号视图（不含 Cookie 等敏感值）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,6 +145,17 @@ pub enum CoreEvent {
         busy: bool,
         message: Option<String>,
     },
+    /// 写操作被抖音要求验证（弹出可见验证窗口）。
+    VerifyRequired {
+        kind: VerifyKind,
+        scene: String,
+        hint: String,
+    },
+    /// 验证状态更新（`active=true` 表示验证进行中；`false` 时 `message` 为结果提示）。
+    VerifyState {
+        active: bool,
+        message: Option<String>,
+    },
     VideoStarted {
         id: String,
         desc: String,
@@ -174,6 +200,7 @@ impl CoreHandle {
         let settings = Settings::load(&config_dir.join(SETTINGS_FILE));
         let (cmd_tx, cmd_rx) = mpsc::channel::<UiCommand>();
         let (evt_tx, evt_rx) = mpsc::channel::<CoreEvent>();
+        let (task_tx, task_rx) = mpsc::channel::<InternalEvent>();
         let state = CoreState::new(
             config_dir,
             settings,
@@ -181,6 +208,8 @@ impl CoreHandle {
             Arc::new(proxy),
             evt_tx,
             cmd_rx,
+            task_tx,
+            task_rx,
         );
         thread::Builder::new()
             .name("mydouyin-core".to_string())
@@ -437,20 +466,14 @@ fn is_auth_expired_api_error(e: &ApiError) -> bool {
     )
 }
 
-fn cookies_from_pairs(pairs: &[(String, String)]) -> Vec<Cookie> {
-    pairs
-        .iter()
-        .filter(|(name, _)| !name.trim().is_empty())
-        .map(|(name, value)| Cookie {
-            name: name.clone(),
-            value: value.clone(),
-            domain: ".douyin.com".into(),
-            path: "/".into(),
-            expires: 0,
-            secure: false,
-            http_only: false,
-        })
-        .collect()
+/// 写任务结果是否仍适用于当前账号状态：会话与账号代次一致。
+pub fn write_result_applies(
+    outcome_session: &str,
+    outcome_generation: u64,
+    current_session: &str,
+    current_generation: u64,
+) -> bool {
+    outcome_session == current_session && outcome_generation == current_generation
 }
 
 fn login_error_message(e: &WebError) -> String {
@@ -596,6 +619,32 @@ enum StartupOutcome {
     Inconclusive,
 }
 
+/// 写/验证后台线程回传 core 线程的内部事件。
+enum InternalEvent {
+    WriteDone {
+        session: String,
+        generation: u64,
+        ctx: WriteContext,
+        result: Result<WriteReply, WriteFailure>,
+    },
+    VerifyDone {
+        session: String,
+        generation: u64,
+        ctx: WriteContext,
+        outcome: VerifyOutcome,
+    },
+}
+
+/// 进行中的可见验证上下文（同一时间最多一个）。
+struct PendingVerification {
+    session: String,
+    generation: u64,
+    ctx: WriteContext,
+    request: VerificationRequest,
+    /// 账号切换/退出时置位，阻止验证窗口关闭后的过期自动重发。
+    cancel: Arc<AtomicBool>,
+}
+
 #[derive(Debug, Clone)]
 enum DetailKind {
     Retry { item_id: String },
@@ -679,9 +728,21 @@ struct CoreState {
     api_cookie_snapshot: Option<String>,
     account_rx: Option<AccountTaskRx>,
     startup_rx: Option<StartupRx>,
+    /// 全局写操作串行闸门（写与验证续接共享）。
+    write_gate: Arc<WriteGate>,
+    /// 后台写/验证线程回传通道。
+    task_tx: Sender<InternalEvent>,
+    task_rx: Receiver<InternalEvent>,
+    /// 每账号签名页宿主缓存（按当前账号 session 懒创建）。
+    pages: HashMap<String, Arc<WritePageHost>>,
+    /// 当前进行中的验证（一次只允许一个）。
+    pending_verify: Option<PendingVerification>,
+    /// Captcha 验证通过后的页内读取窗口截止时间。
+    on_page_until: Option<Instant>,
 }
 
 impl CoreState {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         config_dir: PathBuf,
         settings: Settings,
@@ -689,6 +750,8 @@ impl CoreState {
         proxy: Arc<MediaProxy>,
         evt_tx: Sender<CoreEvent>,
         cmd_rx: Receiver<UiCommand>,
+        task_tx: Sender<InternalEvent>,
+        task_rx: Receiver<InternalEvent>,
     ) -> Self {
         let account_store = AccountStore::new(config_dir.clone());
         let accounts = account_store.load_accounts();
@@ -742,6 +805,12 @@ impl CoreState {
             api_cookie_snapshot,
             account_rx: None,
             startup_rx: None,
+            write_gate: Arc::new(WriteGate::new()),
+            task_tx,
+            task_rx,
+            pages: HashMap::new(),
+            pending_verify: None,
+            on_page_until: None,
         }
     }
 
@@ -823,6 +892,393 @@ impl CoreState {
         }
     }
 
+    // --- 写操作 / 验证编排 / 页面缓存 --------------------------------------
+
+    /// 获取或懒创建指定账号的签名页宿主（创建后把存储 Cookie 写入页面）。
+    fn page_for_session(&mut self, session: &str) -> Result<Arc<WritePageHost>, String> {
+        if let Some(page) = self.pages.get(session) {
+            return Ok(page.clone());
+        }
+        let dir = self.account_store.webview_dir(session)?;
+        let page = WritePageHost::start(dir).map_err(|e| format!("启动抖音网页失败：{e}"))?;
+        self.push_cookies_to_page(&page, session);
+        self.pages.insert(session.to_string(), page.clone());
+        Ok(page)
+    }
+
+    /// 把账号存储的 Cookie 写入页面（best-effort，不打印任何 Cookie 值）。
+    fn push_cookies_to_page(&self, page: &WritePageHost, session: &str) {
+        let Ok(cookies) = self.account_store.load_cookies(session) else {
+            return;
+        };
+        if cookies.is_empty() {
+            return;
+        }
+        let pairs: Vec<(String, String)> = cookies.into_iter().map(|c| (c.name, c.value)).collect();
+        if page.write_cookies(&pairs).is_err() {
+            eprintln!("cookie sync to page failed");
+        }
+    }
+
+    /// 若会话已有缓存的签名页，把存储 Cookie 推入页面（登录/导入/切换后调用）。
+    fn sync_stored_cookies_to_page(&self, session: &str) {
+        if let Some(page) = self.pages.get(session) {
+            self.push_cookies_to_page(page, session);
+        }
+    }
+
+    /// 关闭并移除指定会话的签名页宿主。
+    ///
+    /// 若该会话的可见验证仍在进行（验证线程可能阻塞在验证窗口），仅从缓存移除并让验证
+    /// 结束后的 `Arc` 释放关闭宿主，避免阻塞 core 循环。
+    fn close_page(&mut self, session: &str) {
+        let Some(page) = self.pages.remove(session) else {
+            return;
+        };
+        let verifying = self
+            .pending_verify
+            .as_ref()
+            .is_some_and(|p| p.session == session);
+        if !verifying {
+            page.close();
+        }
+    }
+
+    fn close_all_pages(&mut self) {
+        let sessions: Vec<String> = self.pages.keys().cloned().collect();
+        for session in sessions {
+            self.close_page(&session);
+        }
+    }
+
+    /// 无条件取消进行中的验证状态（账号切换/删除/退出/登录成功时回滚并关闭 UI 验证态）。
+    fn cancel_pending_verification(&mut self) {
+        let Some(pending) = self.pending_verify.take() else {
+            return;
+        };
+        pending.cancel.store(true, Ordering::Relaxed);
+        self.rollback_write_context(&pending.ctx);
+        let _ = self.evt_tx.send(CoreEvent::VerifyState {
+            active: false,
+            message: Some("验证已取消".to_string()),
+        });
+    }
+
+    /// 页面 → 账号存储 Cookie 同步（仅有效登录、且变化时写入）；变化时刷新请求快照。
+    fn sync_session_cookies(&mut self, session: &str) {
+        let Some(page) = self.pages.get(session).cloned() else {
+            return;
+        };
+        if let Ok(true) = sync_web_cookies(
+            page.as_ref(),
+            &self.account_store,
+            &mut self.accounts,
+            session,
+        ) {
+            self.refresh_cookie_snapshot();
+        }
+    }
+
+    /// 开启或延长页内读取窗口（已有更晚截止时间时保留更晚者）。
+    fn extend_on_page_window(&mut self, now: Instant) {
+        let until = now + ON_PAGE_WINDOW;
+        if !read_via_page(self.on_page_until, until) {
+            self.on_page_until = Some(until);
+        }
+    }
+
+    /// 当前是否处于页内读取窗口。
+    #[allow(dead_code)]
+    fn page_read_window_open(&self, now: Instant) -> bool {
+        read_via_page(self.on_page_until, now)
+    }
+
+    /// 页面读取窗口内通过当前账号签名页读取 JSON 字节（供 Task 6 评论/表情读取使用）。
+    #[allow(dead_code)]
+    fn fetch_read_json_bytes(&mut self, path: &str, query: &str) -> Result<Vec<u8>, String> {
+        let session = self.accounts.current.clone();
+        if session.is_empty() || self.accounts.index_of(&session).is_none() {
+            return Err(MSG_WRITE_NEED_LOGIN.to_string());
+        }
+        if !self.page_read_window_open(Instant::now()) {
+            return Err("当前未处于页面读取窗口".to_string());
+        }
+        let page = self.page_for_session(&session)?;
+        page_json_bytes(page.as_ref(), path, query).map_err(|e| e.to_string())
+    }
+
+    /// 统一写入口（Task 5/7/8 的点赞/收藏/关注/评论/弹幕均经此提交）：
+    /// 未登录直接报错；验证进行中拒绝新写；后台线程执行 `send_write` 并把结果回传 core 线程。
+    #[allow(dead_code)]
+    fn submit_write(&mut self, ctx: WriteContext, request: WriteRequest) {
+        if self.pending_verify.is_some() {
+            let _ = self
+                .evt_tx
+                .send(CoreEvent::Error(MSG_VERIFY_BUSY.to_string()));
+            return;
+        }
+        let session = self.accounts.current.clone();
+        if session.is_empty() || self.accounts.index_of(&session).is_none() {
+            let _ = self
+                .evt_tx
+                .send(CoreEvent::Error(MSG_WRITE_NEED_LOGIN.to_string()));
+            return;
+        }
+        let page = match self.page_for_session(&session) {
+            Ok(page) => page,
+            Err(msg) => {
+                let _ = self.evt_tx.send(CoreEvent::Error(msg));
+                return;
+            }
+        };
+        let gate = self.write_gate.clone();
+        let tx = self.task_tx.clone();
+        let generation = self.account_generation;
+        let spawned = thread::Builder::new()
+            .name("mydouyin-write".to_string())
+            .spawn(move || {
+                let result = send_write(page.as_ref(), &gate, &request, DEFAULT_RETRY_DELAY);
+                let _ = tx.send(InternalEvent::WriteDone {
+                    session,
+                    generation,
+                    ctx,
+                    result,
+                });
+            });
+        if spawned.is_err() {
+            let _ = self.evt_tx.send(CoreEvent::Error(
+                "写操作线程启动失败，请稍后重试".to_string(),
+            ));
+        }
+    }
+
+    fn poll_internal(&mut self) {
+        loop {
+            match self.task_rx.try_recv() {
+                Ok(InternalEvent::WriteDone {
+                    session,
+                    generation,
+                    ctx,
+                    result,
+                }) => self.handle_write_done(&session, generation, ctx, result),
+                Ok(InternalEvent::VerifyDone {
+                    session,
+                    generation,
+                    ctx,
+                    outcome,
+                }) => self.handle_verify_done(&session, generation, ctx, outcome),
+                Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
+            }
+        }
+    }
+
+    fn handle_write_done(
+        &mut self,
+        session: &str,
+        generation: u64,
+        ctx: WriteContext,
+        result: Result<WriteReply, WriteFailure>,
+    ) {
+        if !write_result_applies(
+            session,
+            generation,
+            &self.accounts.current,
+            self.account_generation,
+        ) {
+            let _ = self
+                .evt_tx
+                .send(CoreEvent::Error("账号已切换，操作已取消".to_string()));
+            return;
+        }
+        // 任何写操作完成后都同步页面续期后的 Cookie。
+        self.sync_session_cookies(session);
+        match result {
+            Ok(reply) => self.apply_write_success(&ctx, &reply),
+            Err(WriteFailure::VerifyPassport {
+                scene,
+                decision,
+                url,
+                pending,
+            }) => {
+                self.begin_verification(
+                    session,
+                    ctx,
+                    VerifyKind::Passport,
+                    scene,
+                    decision,
+                    url,
+                    pending,
+                );
+            }
+            Err(WriteFailure::VerifyCaptcha { pending }) => {
+                self.begin_verification(
+                    session,
+                    ctx,
+                    VerifyKind::Captcha,
+                    String::new(),
+                    String::new(),
+                    None,
+                    pending,
+                );
+            }
+            Err(failure) => {
+                let msg = write_failure_message(&failure);
+                self.rollback_write_context(&ctx);
+                let _ = self.evt_tx.send(CoreEvent::Error(msg));
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn begin_verification(
+        &mut self,
+        session: &str,
+        ctx: WriteContext,
+        kind: VerifyKind,
+        scene: String,
+        decision: String,
+        url: Option<String>,
+        pending: PendingWrite,
+    ) {
+        if self.pending_verify.is_some() {
+            self.rollback_write_context(&ctx);
+            let _ = self
+                .evt_tx
+                .send(CoreEvent::Error(MSG_VERIFY_BUSY.to_string()));
+            return;
+        }
+        let Some(page) = self.pages.get(session).cloned() else {
+            self.rollback_write_context(&ctx);
+            let msg = "验证未完成：请重试".to_string();
+            let _ = self.evt_tx.send(CoreEvent::VerifyState {
+                active: false,
+                message: Some(msg.clone()),
+            });
+            let _ = self.evt_tx.send(CoreEvent::Error(msg));
+            return;
+        };
+        let hint = verify_hint(kind, &scene);
+        let _ = self.evt_tx.send(CoreEvent::VerifyRequired {
+            kind,
+            scene: scene.clone(),
+            hint: hint.clone(),
+        });
+        let _ = self.evt_tx.send(CoreEvent::VerifyState {
+            active: true,
+            message: Some(hint),
+        });
+        let request = VerificationRequest {
+            kind,
+            scene,
+            decision,
+            url,
+            pending,
+        };
+        let generation = self.account_generation;
+        let session_thread = session.to_string();
+        let page_thread = page;
+        let gate = self.write_gate.clone();
+        let tx = self.task_tx.clone();
+        let req_thread = request.clone();
+        let ctx_thread = ctx.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_thread = cancel.clone();
+        let spawned = thread::Builder::new()
+            .name("mydouyin-verify".to_string())
+            .spawn(move || {
+                let outcome = run_verification_cancellable(
+                    page_thread.as_ref(),
+                    &gate,
+                    &req_thread,
+                    RESEND_TIMEOUT,
+                    Some(&cancel_thread),
+                );
+                let _ = tx.send(InternalEvent::VerifyDone {
+                    session: session_thread,
+                    generation,
+                    ctx: ctx_thread,
+                    outcome,
+                });
+            });
+        match spawned {
+            Ok(_) => {
+                self.pending_verify = Some(PendingVerification {
+                    session: session.to_string(),
+                    generation,
+                    ctx,
+                    request,
+                    cancel,
+                });
+            }
+            Err(_) => {
+                self.rollback_write_context(&ctx);
+                let msg = "验证未完成：请重试".to_string();
+                let _ = self.evt_tx.send(CoreEvent::VerifyState {
+                    active: false,
+                    message: Some(msg.clone()),
+                });
+                let _ = self.evt_tx.send(CoreEvent::Error(msg));
+            }
+        }
+    }
+
+    fn handle_verify_done(
+        &mut self,
+        session: &str,
+        generation: u64,
+        ctx: WriteContext,
+        outcome: VerifyOutcome,
+    ) {
+        // 过期/已取消的验证结果不得误取走当前进行中的验证上下文。
+        if !self
+            .pending_verify
+            .as_ref()
+            .is_some_and(|p| p.session == session && p.generation == generation)
+        {
+            return;
+        }
+        let Some(pending) = self.pending_verify.take() else {
+            return;
+        };
+        if !write_result_applies(
+            session,
+            generation,
+            &self.accounts.current,
+            self.account_generation,
+        ) {
+            return;
+        }
+        self.sync_session_cookies(session);
+        let transition = verify_terminal_transition(pending.request.kind, &outcome);
+        if transition.on_page_until {
+            self.extend_on_page_window(Instant::now());
+        }
+        let _ = self.evt_tx.send(CoreEvent::VerifyState {
+            active: false,
+            message: transition.message,
+        });
+        if transition.apply_success {
+            if let VerifyOutcome::Resent(Ok(reply)) = outcome {
+                self.apply_write_success(&ctx, &reply);
+            }
+        } else {
+            self.rollback_write_context(&ctx);
+        }
+        if let Some(err) = transition.error {
+            let _ = self.evt_tx.send(CoreEvent::Error(err));
+        }
+    }
+
+    /// 写成功后的统一收尾（Task 5/7/8 在此按 `ctx` 应用乐观状态并发送对应事件）。
+    fn apply_write_success(&mut self, ctx: &WriteContext, reply: &WriteReply) {
+        let _ = (ctx, reply);
+    }
+
+    /// 写失败/验证未完成时的状态回滚（Task 5/7/8 在此发送回滚事件）。
+    fn rollback_write_context(&mut self, ctx: &WriteContext) {
+        let _ = ctx;
+    }
+
     // --- 账号命令 -----------------------------------------------------------
 
     fn cmd_open_login(&mut self, add_account: bool) {
@@ -830,6 +1286,17 @@ impl CoreState {
             return;
         }
         let session = login_target_session(&self.accounts, add_account);
+        // 验证进行中且目标会话正在使用同一 WebView2 环境时拒绝登录，避免并发环境冲突。
+        if self
+            .pending_verify
+            .as_ref()
+            .is_some_and(|p| p.session == session)
+        {
+            self.set_login_state(false, Some("请先完成当前验证后再登录".to_string()));
+            return;
+        }
+        // 登录前关闭并移除该会话已有签名页宿主（同一 user_data_dir 避免跨线程重复环境）。
+        self.close_page(&session);
         let webview_dir = match self.account_store.webview_dir(&session) {
             Ok(dir) => dir,
             Err(_) => {
@@ -901,9 +1368,13 @@ impl CoreState {
             return;
         }
         let mut updated = self.accounts.clone();
+        let previous = self.accounts.current.clone();
         match self.account_store.switch(&mut updated, session) {
             Ok(()) => {
                 self.accounts = updated;
+                self.close_page(&previous);
+                self.cancel_pending_verification();
+                self.sync_stored_cookies_to_page(&self.accounts.current);
                 self.bump_account_generation();
                 self.sync_logged_in_profile();
                 self.refresh_cookie_snapshot();
@@ -927,6 +1398,9 @@ impl CoreState {
         match self.account_store.remove(&mut updated, session) {
             Ok(_) => {
                 self.accounts = updated;
+                self.close_page(session);
+                self.cancel_pending_verification();
+                self.sync_stored_cookies_to_page(&self.accounts.current);
                 self.bump_account_generation();
                 self.sync_logged_in_profile();
                 self.refresh_cookie_snapshot();
@@ -948,9 +1422,13 @@ impl CoreState {
             return;
         }
         let mut updated = self.accounts.clone();
+        let previous = self.accounts.current.clone();
         match self.account_store.logout(&mut updated) {
             Ok(()) => {
                 self.accounts = updated;
+                self.close_page(&previous);
+                self.cancel_pending_verification();
+                self.sync_stored_cookies_to_page(&self.accounts.current);
                 self.bump_account_generation();
                 self.sync_logged_in_profile();
                 self.refresh_cookie_snapshot();
@@ -977,6 +1455,7 @@ impl CoreState {
             return;
         }
         let mut updated = self.accounts.clone();
+        let previous = self.accounts.current.clone();
         let account = Account {
             session: session.clone(),
             uid: profile.uid.clone(),
@@ -985,8 +1464,16 @@ impl CoreState {
             avatar: profile.avatar.clone(),
         };
         match self.account_store.upsert(&mut updated, account, cookies) {
-            Ok(_dropped) => {
+            Ok(dropped) => {
                 self.accounts = updated;
+                if previous != session {
+                    self.close_page(&previous);
+                }
+                for old in &dropped {
+                    self.close_page(old);
+                }
+                self.cancel_pending_verification();
+                self.sync_stored_cookies_to_page(&session);
                 self.bump_account_generation();
                 self.sync_logged_in_profile();
                 self.refresh_cookie_snapshot();
@@ -1161,9 +1648,13 @@ impl CoreState {
 
     fn handle_startup_logout(&mut self) {
         let mut updated = self.accounts.clone();
+        let previous = self.accounts.current.clone();
         match self.account_store.logout(&mut updated) {
             Ok(()) => {
                 self.accounts = updated;
+                self.close_page(&previous);
+                self.cancel_pending_verification();
+                self.sync_stored_cookies_to_page(&self.accounts.current);
                 self.bump_account_generation();
                 self.sync_logged_in_profile();
                 self.refresh_cookie_snapshot();
@@ -2470,6 +2961,7 @@ impl CoreState {
             drop(cur.player);
         }
         self.drop_warm();
+        self.close_all_pages();
         if let Err(e) = self.settings.save(&self.settings_path()) {
             eprintln!("save settings failed: {e}");
         }
@@ -2567,6 +3059,7 @@ fn run_core(mut state: CoreState) {
         state.poll_current();
         state.poll_account_task();
         state.poll_startup_check();
+        state.poll_internal();
         state.poll_warm();
         state.poll_fetch();
         state.poll_detail();
@@ -2945,6 +3438,14 @@ mod tests {
         assert!(!is_auth_expired_api_error(&ApiError::NotJson {
             path: "/x".into()
         }));
+    }
+
+    #[test]
+    fn write_result_applies_requires_matching_session_and_generation() {
+        assert!(write_result_applies("s1", 3, "s1", 3));
+        assert!(!write_result_applies("s1", 2, "s1", 3));
+        assert!(!write_result_applies("s1", 3, "s2", 3));
+        assert!(!write_result_applies("s1", 3, "s1", 4));
     }
 
     #[test]

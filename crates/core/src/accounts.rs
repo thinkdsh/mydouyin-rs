@@ -256,6 +256,27 @@ impl AccountStore {
         Err("账号 Cookie 不存在".to_string())
     }
 
+    /// 覆盖指定会话的 Cookie 文件（不从 `accounts.json` 改动账号元数据或当前会话）。
+    /// `sync_mirror=true` 时同时刷新当前账号镜像 `cookies.json`。
+    pub fn save_cookies(
+        &self,
+        session: &str,
+        cookies: &[Cookie],
+        sync_mirror: bool,
+    ) -> Result<(), String> {
+        if !is_valid_session(session) {
+            return Err(INVALID_SESSION_ERR.to_string());
+        }
+        let bytes = serde_json::to_vec(cookies).map_err(|e| format!("encode cookies: {e}"))?;
+        write_private(&self.account_cookies_path(session)?, &bytes)
+            .map_err(|e| format!("write account cookies: {e}"))?;
+        if sync_mirror {
+            write_private(&self.current_cookies_path(), &bytes)
+                .map_err(|e| format!("write current cookies: {e}"))?;
+        }
+        Ok(())
+    }
+
     /// 在覆盖当前镜像前，把 M0 旧 `cookies.json` 落到 `account-cookies/default.json`，
     /// 仅当 `default` 仍在账号列表中且其独立 Cookie 文件缺失、镜像仍为旧格式时执行。
     fn materialize_legacy_cookies(&self, accs: &Accounts) -> Result<(), String> {

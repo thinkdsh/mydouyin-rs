@@ -67,7 +67,7 @@ pub fn register_anonymous(client: &Client) -> Result<Device, ApiError> {
         .header("Content-Type", "application/json")
         .body(REGISTER_BODY)
         .send()
-        .map_err(ApiError::Http)?;
+        .map_err(ApiError::from_reqwest)?;
     let status = resp.status();
     if !status.is_success() {
         return Err(ApiError::Status {

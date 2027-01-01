@@ -189,7 +189,7 @@ impl DouyinClient {
         if !self.cookies.is_empty() {
             req = req.header("Cookie", self.cookies.clone());
         }
-        let resp = req.send().map_err(ApiError::Http)?;
+        let resp = req.send().map_err(ApiError::from_reqwest)?;
         let status = resp.status();
         if status.as_u16() == 403 {
             return Err(ApiError::Status {
@@ -206,7 +206,7 @@ impl DouyinClient {
         if resp.headers().get("x-vc-bdturing-parameters").is_some() {
             return Err(ApiError::Verify { path: path.into() });
         }
-        let bytes = resp.bytes().map_err(ApiError::Http)?.to_vec();
+        let bytes = resp.bytes().map_err(ApiError::from_reqwest)?.to_vec();
         if bytes.is_empty() {
             return Err(ApiError::Empty { path: path.into() });
         }

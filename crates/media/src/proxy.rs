@@ -1,5 +1,8 @@
 //! 本地回环 HTTP 媒体代理：只监听 127.0.0.1，向上游注入 Referer/UA、透传 Range，
-//! 并在 403/410/5xx/超时时回退到备用上游 CDN。
+//! 并在连接失败、响应头阶段超时（预检超时）、403/410/5xx 时回退到备用上游 CDN。
+//!
+//! 响应头阶段由带短总超时的预检请求界定（上游接受 TCP 却不发响应头时也能在限定时间内
+//! 切换到备用上游）；选定上游后的流式响应体不设总时长限制，慢速大文件不会被截断。
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -16,6 +19,10 @@ use crate::mf::MediaError;
 
 pub const PROXY_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36";
 
+const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+/// 默认上游响应头预检超时（≤5s，保证响应头阶段卡死时能及时回退）。
+const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
+
 #[derive(Debug, Clone)]
 pub struct ProxyRoute {
     pub upstreams: Vec<String>,
@@ -31,6 +38,11 @@ pub struct MediaProxy {
 
 impl MediaProxy {
     pub fn start() -> Result<Self, MediaError> {
+        Self::start_with_probe_timeout(DEFAULT_PROBE_TIMEOUT)
+    }
+
+    /// 同 [`MediaProxy::start`]，但可自定义上游响应头阶段预检超时（测试中可设得很小）。
+    pub fn start_with_probe_timeout(probe_timeout: Duration) -> Result<Self, MediaError> {
         let listener = TcpListener::bind(("127.0.0.1", 0))
             .map_err(|e| MediaError::Msg(format!("proxy bind: {e}")))?;
         listener
@@ -45,11 +57,17 @@ impl MediaProxy {
         let routes_bg = routes.clone();
         let stop_bg = stop.clone();
         thread::spawn(move || {
-            // 流式响应体不应受总时长限制（reqwest blocking 的 `.timeout()` 会覆盖响应体传输，
-            // 慢 CDN / 大 1080p 条目超过 30s 会被中途截断）；上游仅靠 connect_timeout 在死/黑洞地址时回退，
-            // 传输中途停滞由客户端 / MF 侧与 OS TCP 处理。
+            // 预检客户端带总超时：只用于确认上游能在限定时间内返回响应头。
+            // 上游接受 TCP 却不发响应头时在这里超时并回退，不会拖住处理线程。
+            let probe_client = Client::builder()
+                .connect_timeout(probe_timeout)
+                .timeout(probe_timeout)
+                .build()
+                .expect("proxy probe reqwest client");
+            // 流式客户端不设总时长：响应体传输（慢 CDN / 大 1080p）不被截断；
+            // 连接阶段仍有 connect_timeout，响应头阶段由上面的预检负责。
             let client = Client::builder()
-                .connect_timeout(Duration::from_secs(8))
+                .connect_timeout(UPSTREAM_CONNECT_TIMEOUT)
                 .build()
                 .expect("proxy reqwest client");
             while !stop_bg.load(Ordering::Relaxed) {
@@ -60,8 +78,9 @@ impl MediaProxy {
                         let _ = stream.set_nonblocking(false);
                         let routes = routes_bg.clone();
                         let client = client.clone();
+                        let probe_client = probe_client.clone();
                         thread::spawn(move || {
-                            let _ = handle_conn(stream, &routes, &client);
+                            let _ = handle_conn(stream, &routes, &client, &probe_client);
                         });
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -164,6 +183,7 @@ fn handle_conn(
     mut stream: TcpStream,
     routes: &Mutex<HashMap<u64, Arc<ProxyRoute>>>,
     client: &Client,
+    probe_client: &Client,
 ) -> std::io::Result<()> {
     let req = read_request_head(&mut stream)?;
     if req.method != "GET" && req.method != "HEAD" {
@@ -192,19 +212,40 @@ fn handle_conn(
     let is_head = req.method == "HEAD";
     let mut last_err = String::from("no upstream");
     for upstream in &route.upstreams {
-        let method = if is_head { Method::HEAD } else { Method::GET };
-        let mut rb = client
-            .request(method, upstream)
-            .header("User-Agent", PROXY_UA)
-            .header("Referer", route.referer.as_str())
-            .header("Accept", "*/*");
-        if let Some(r) = &range {
-            rb = rb.header("Range", r.as_str());
+        let build = |client: &Client| {
+            let method = if is_head { Method::HEAD } else { Method::GET };
+            let mut rb = client
+                .request(method, upstream)
+                .header("User-Agent", PROXY_UA)
+                .header("Referer", route.referer.as_str())
+                .header("Accept", "*/*");
+            if let Some(r) = &range {
+                rb = rb.header("Range", r.as_str());
+            }
+            rb
+        };
+        // 响应头阶段预检：带短总超时的客户端发送同样的请求头（含 Range），
+        // 只等待并检查响应头；上游接受 TCP 但不发响应头时在此超时并回退。
+        match build(probe_client).send() {
+            Ok(probe) => {
+                let code = probe.status().as_u16();
+                if code == 403 || code == 410 || code >= 500 {
+                    last_err = format!("{upstream}: http {code}");
+                    continue;
+                }
+                // 丢弃预检响应与连接，不读取响应体。
+                drop(probe);
+            }
+            Err(e) => {
+                last_err = format!("{upstream}: {}", e.without_url());
+                continue;
+            }
         }
-        let resp = match rb.send() {
+        // 选定上游后用无总时长限制的客户端发起真正的流式请求。
+        let resp = match build(client).send() {
             Ok(r) => r,
             Err(e) => {
-                last_err = format!("{upstream}: {e}");
+                last_err = format!("{upstream}: {}", e.without_url());
                 continue;
             }
         };
@@ -306,5 +347,52 @@ mod tests {
         assert!(seen_lower.contains("referer: https://www.douyin.com/"));
         assert!(seen_lower.contains("user-agent: mozilla/5.0"));
         assert!(seen_lower.contains("range: bytes=0-4"));
+    }
+
+    /// 接受 TCP 连接但永不发送响应头的上游（响应头阶段卡死）。
+    fn spawn_stalling_upstream() -> String {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            let mut held = Vec::new();
+            for _ in 0..8 {
+                match listener.accept() {
+                    Ok((s, _)) => held.push(s),
+                    Err(_) => break,
+                }
+            }
+        });
+        format!("http://{addr}/stalled.mp4")
+    }
+
+    #[test]
+    fn fails_over_when_primary_stalls_before_headers() {
+        let primary = spawn_stalling_upstream();
+        let backup = spawn_upstream(
+            "206 Partial Content",
+            "Content-Range: bytes 0-4/10\r\nAccept-Ranges: bytes\r\nContent-Type: video/mp4\r\n",
+            b"VIDEO",
+            None,
+        );
+        let proxy = MediaProxy::start_with_probe_timeout(Duration::from_millis(400)).unwrap();
+        let url = proxy.local_url(vec![primary, backup], "https://www.douyin.com/");
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let start = std::time::Instant::now();
+        let resp = client
+            .get(&url)
+            .header("Range", "bytes=0-4")
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 206);
+        assert_eq!(resp.bytes().unwrap().as_ref(), b"VIDEO");
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "failover to backup took {:?}",
+            start.elapsed()
+        );
     }
 }

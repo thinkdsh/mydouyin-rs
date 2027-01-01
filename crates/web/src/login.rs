@@ -23,8 +23,11 @@ const PROFILE_JS: &str = r#"
 })()
 "#;
 
-const POLL_INTERVAL: Duration = Duration::from_secs(1);
+const POLL_INTERVAL: Duration = Duration::from_secs(2);
 const TICK: Duration = Duration::from_millis(20);
+/// 探测长期停留在 `"pending"`（远超一次正常 fetch RTT）时允许重新发起一次。
+const PROBE_PENDING_REKICK: Duration = Duration::from_secs(5);
+const PROBE_PENDING_MARKER: &str = "pending";
 
 /// 登录成功结果。`cookies` 为 `https://www.douyin.com` 下的全部 Cookie（名称、值）。
 #[derive(Debug, Clone)]
@@ -46,7 +49,7 @@ struct ProfileEnvelope {
 /// 打开可见登录窗口并等待扫码登录完成。
 ///
 /// - 在专用 UI 线程（当前线程）创建 800x900 窗口与可见 WebView2；
-/// - 每 1 秒在页面内请求 `profile/self`，要求 `status_code == 0` 且 `user.uid` 非空；
+/// - 每 2 秒读取页面内 `profile/self` 探测结果，要求 `status_code == 0` 且 `user.uid` 非空；
 /// - 通过后读取 Cookie 并要求存在非空 `sessionid`；
 /// - 超时返回 `WebError::Timeout`，窗口关闭返回 `WebError::Closed`。
 pub fn login_interactive(user_data_dir: &Path, timeout: Duration) -> Result<LoginResult, WebError> {
@@ -70,6 +73,8 @@ pub fn login_interactive(user_data_dir: &Path, timeout: Duration) -> Result<Logi
 
     let deadline = Instant::now() + timeout;
     let mut next_poll = Instant::now();
+    // 上次重新发起探测的时间；None 表示尚未发起或结果已结算。
+    let mut last_kick: Option<Instant> = None;
 
     let result = loop {
         if controller::pump_messages() || controller::window_closed() {
@@ -80,7 +85,7 @@ pub fn login_interactive(user_data_dir: &Path, timeout: Duration) -> Result<Logi
         }
         if Instant::now() >= next_poll {
             next_poll = Instant::now() + POLL_INTERVAL;
-            match check_login(&host) {
+            match check_login(&host, &mut last_kick) {
                 Ok(Some(login)) => break Ok(login),
                 // 尚未登录 / 响应不满足校验条件：继续等待。
                 Ok(None) => {}
@@ -116,13 +121,17 @@ fn kick_profile_probe(host: &WebHost) -> Result<(), WebError> {
     Ok(())
 }
 
-/// 读取上一轮探测结果字符串；尚未完成时返回 `None`。
-fn read_profile_probe(host: &WebHost) -> Result<Option<String>, WebError> {
-    let raw = host.execute_script(
-        "(typeof window.__mdProfile === 'string' && window.__mdProfile !== 'pending') ? window.__mdProfile : ''",
-    )?;
-    // ExecuteScript 返回 JSON 字面量（这里是一个 JSON 字符串）。
-    let text: String = serde_json::from_str(&raw)?;
+/// 读取 `window.__mdProfile` 原始标记并归类为：未初始化/非字符串 → `None`，
+/// 否则返回标记字符串（`"pending"` 或上一次结果 JSON 字符串）。
+fn read_profile_marker(host: &WebHost) -> Result<Option<String>, WebError> {
+    let raw =
+        host.execute_script("(typeof window.__mdProfile === 'string') ? window.__mdProfile : ''")?;
+    Ok(decode_probe_marker(&raw)?)
+}
+
+/// ExecuteScript 返回 JSON 字面量（这里是一个 JSON 字符串）：空字符串表示标记缺失。
+fn decode_probe_marker(raw: &str) -> Result<Option<String>, serde_json::Error> {
+    let text: String = serde_json::from_str(raw)?;
     if text.is_empty() {
         Ok(None)
     } else {
@@ -130,21 +139,72 @@ fn read_profile_probe(host: &WebHost) -> Result<Option<String>, WebError> {
     }
 }
 
-fn check_login(host: &WebHost) -> Result<Option<LoginResult>, WebError> {
-    let Some(profile_text) = read_profile_probe(host)? else {
-        kick_profile_probe(host)?;
-        return Ok(None);
+/// 单次轮询对探测标记的处置决策。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProbeAction {
+    /// 标记缺失、未初始化，或 `"pending"` 已超过阈值：重新发起一次探测。
+    Kick,
+    /// 探测仍在进行且未超过阈值：本轮不重发，避免重置已接近完成的结果。
+    Wait,
+    /// 已有结果字符串：直接解析，不重发。
+    Reparse(String),
+}
+
+/// 根据当前标记与距上次 kick 的时长决定下一步。
+fn decide_probe(marker: Option<&str>, pending_for: Duration) -> ProbeAction {
+    match marker {
+        None | Some("") => ProbeAction::Kick,
+        Some(PROBE_PENDING_MARKER) => {
+            if pending_for >= PROBE_PENDING_REKICK {
+                ProbeAction::Kick
+            } else {
+                ProbeAction::Wait
+            }
+        }
+        Some(result) => ProbeAction::Reparse(result.to_string()),
+    }
+}
+
+/// 发起一次探测并记录时间戳。
+fn kick_and_mark(host: &WebHost, last_kick: &mut Option<Instant>) -> Result<(), WebError> {
+    kick_profile_probe(host)?;
+    *last_kick = Some(Instant::now());
+    Ok(())
+}
+
+fn check_login(
+    host: &WebHost,
+    last_kick: &mut Option<Instant>,
+) -> Result<Option<LoginResult>, WebError> {
+    let marker = read_profile_marker(host)?;
+    let pending_for = last_kick.map(|t| t.elapsed()).unwrap_or(Duration::MAX);
+    let envelope: ProfileEnvelope = match decide_probe(marker.as_deref(), pending_for) {
+        ProbeAction::Kick => {
+            kick_and_mark(host, last_kick)?;
+            return Ok(None);
+        }
+        ProbeAction::Wait => return Ok(None),
+        ProbeAction::Reparse(text) => {
+            // 结果已结算，清除 pending 计时；解析失败则重新发起探测。
+            *last_kick = None;
+            match serde_json::from_str(&text) {
+                Ok(env) => env,
+                Err(_) => {
+                    kick_and_mark(host, last_kick)?;
+                    return Ok(None);
+                }
+            }
+        }
     };
 
-    let envelope: ProfileEnvelope = serde_json::from_str(&profile_text)?;
     if envelope.http != 200 {
-        kick_profile_probe(host)?;
+        kick_and_mark(host, last_kick)?;
         return Ok(None);
     }
     let body: Value = match serde_json::from_str(&envelope.body) {
         Ok(v) => v,
         Err(_) => {
-            kick_profile_probe(host)?;
+            kick_and_mark(host, last_kick)?;
             return Ok(None);
         }
     };
@@ -158,7 +218,7 @@ fn check_login(host: &WebHost) -> Result<Option<LoginResult>, WebError> {
             .unwrap_or(false);
 
     if !valid_profile {
-        kick_profile_probe(host)?;
+        kick_and_mark(host, last_kick)?;
         return Ok(None);
     }
 
@@ -183,7 +243,7 @@ fn check_login(host: &WebHost) -> Result<Option<LoginResult>, WebError> {
         .unwrap_or_default();
     if sessionid.is_empty() {
         // profile 有效但 Cookie 尚未就绪：下轮再试。
-        kick_profile_probe(host)?;
+        kick_and_mark(host, last_kick)?;
         return Ok(None);
     }
 
@@ -201,5 +261,83 @@ fn uid_to_string(v: &Value) -> String {
         Value::String(s) => s.clone(),
         Value::Number(n) => n.to_string(),
         _ => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probe_kicks_once_when_marker_absent() {
+        // 从未发起探测（标记为 undefined/非字符串）或标记为空：必须 kick。
+        assert_eq!(decide_probe(None, Duration::ZERO), ProbeAction::Kick);
+        assert_eq!(
+            decide_probe(None, Duration::from_secs(1)),
+            ProbeAction::Kick
+        );
+        assert_eq!(
+            decide_probe(Some(""), Duration::from_secs(1)),
+            ProbeAction::Kick
+        );
+    }
+
+    #[test]
+    fn probe_waits_on_pending_within_threshold() {
+        // fetch 尚未返回且未超过阈值：不得重新 kick（否则会重置 pending 并漏掉结果）。
+        assert_eq!(
+            decide_probe(Some("pending"), Duration::ZERO),
+            ProbeAction::Wait
+        );
+        assert_eq!(
+            decide_probe(Some("pending"), Duration::from_millis(900)),
+            ProbeAction::Wait
+        );
+        assert_eq!(
+            decide_probe(
+                Some("pending"),
+                PROBE_PENDING_REKICK - Duration::from_millis(1)
+            ),
+            ProbeAction::Wait
+        );
+    }
+
+    #[test]
+    fn probe_rekicks_when_pending_exceeds_threshold() {
+        assert_eq!(
+            decide_probe(Some("pending"), PROBE_PENDING_REKICK),
+            ProbeAction::Kick
+        );
+        assert_eq!(
+            decide_probe(Some("pending"), Duration::from_secs(30)),
+            ProbeAction::Kick
+        );
+    }
+
+    #[test]
+    fn probe_parses_result_without_rekick() {
+        let result = r#"{"http":200,"body":"{}"}"#;
+        // 已有结果：直接解析，即使距离上次 kick 很久也不再重新 kick。
+        assert_eq!(
+            decide_probe(Some(result), Duration::ZERO),
+            ProbeAction::Reparse(result.to_string())
+        );
+        assert_eq!(
+            decide_probe(Some(result), Duration::from_secs(60)),
+            ProbeAction::Reparse(result.to_string())
+        );
+    }
+
+    #[test]
+    fn probe_marker_decoding_distinguishes_absent_pending_and_result() {
+        assert_eq!(decode_probe_marker("\"\"").unwrap(), None);
+        assert_eq!(
+            decode_probe_marker("\"pending\"").unwrap(),
+            Some("pending".to_string())
+        );
+        let result = r#"{"http":200,"body":"{}"}"#;
+        let raw = serde_json::to_string(result).unwrap();
+        assert_eq!(decode_probe_marker(&raw).unwrap(), Some(result.to_string()));
+        assert!(decode_probe_marker("not json").is_err());
     }
 }

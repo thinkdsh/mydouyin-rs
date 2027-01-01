@@ -555,6 +555,40 @@ impl OpenGeneration {
     }
 }
 
+/// 异步打开在途时清晰度偏好变化的处理决策。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingQualityDecision {
+    Keep,
+    Restart,
+}
+
+/// 在途打开请求已按 `selected_quality` 选档：仅当新偏好选出的档位不同（或无可用档位）
+/// 时才取消旧打开并以新清晰度重启同一目标，避免无谓取消在途打开。
+fn pending_quality_decision(
+    selected_quality: &str,
+    new_quality: Option<&str>,
+) -> PendingQualityDecision {
+    if new_quality == Some(selected_quality) {
+        PendingQualityDecision::Keep
+    } else {
+        PendingQualityDecision::Restart
+    }
+}
+
+/// 提取在途打开请求的重启目标元数据：清晰度变更重启时沿用目标索引、起播位置、
+/// 重试标记与切换计时，仅让 `begin_play` 按新设置重新选档。
+fn pending_restart_target(
+    pending: &PendingOpen,
+) -> (FeedItem, Option<usize>, i64, bool, Option<Instant>) {
+    (
+        pending.item.clone(),
+        pending.idx,
+        pending.start_ms,
+        pending.retried,
+        pending.switch_cmd_at,
+    )
+}
+
 /// 读取验证窗口关闭/读取完成后是否回填未标记的弹幕窗口：
 /// - 窗口关闭（`ok=true`）时不立即回填，避免用户未通过验证时关闭窗口立刻再次弹验证；
 /// - 仅当验证后的重试读取成功（`verified && Ok`）才回填未标记窗口（不重置已请求记录）；
@@ -4925,6 +4959,27 @@ impl CoreState {
     }
 
     fn apply_quality_change(&mut self) {
+        // 冷打开在途时 `current` 为 None：若用户在此期间切换清晰度，不能静默丢弃，
+        // 应取消旧打开并以新清晰度重启同一目标（保留索引/起播位置/重试/切换计时）。
+        if self.current.is_none() {
+            let Some(pending) = self.pending_open.as_ref() else {
+                return;
+            };
+            let new_quality = pending
+                .item
+                .select(&self.settings.quality, media_hevc_ok())
+                .map(|(_, _, name)| name);
+            if pending_quality_decision(&pending.selected_quality, new_quality.as_deref())
+                == PendingQualityDecision::Keep
+            {
+                return;
+            }
+            let (item, idx, start_ms, retried, switch_cmd_at) = pending_restart_target(pending);
+            self.drop_warm();
+            self.cancel_pending_open();
+            self.begin_play(item, idx, start_ms, retried, switch_cmd_at);
+            return;
+        }
         let Some((item, quality, position_ms, retried)) = self.current.as_ref().map(|c| {
             (
                 c.item.clone(),
@@ -6471,6 +6526,94 @@ mod tests {
         let third = gen.start();
         gen.cancel();
         assert!(!gen.take_if_current(third));
+    }
+
+    #[test]
+    fn quality_change_during_pending_open_cancels_and_restarts_with_new_quality() {
+        let mut target = item("v1", false, false);
+        target.play_url = "https://v.example/v1-h264".to_string();
+        target.qualities = vec![
+            Quality {
+                name: "720P".to_string(),
+                codec: VideoCodec::H264,
+                url: "https://v.example/v1-720".to_string(),
+                backup_urls: Vec::new(),
+                size: 100,
+                width: 1280,
+                height: 720,
+            },
+            Quality {
+                name: "1080P".to_string(),
+                codec: VideoCodec::H264,
+                url: "https://v.example/v1-1080".to_string(),
+                backup_urls: Vec::new(),
+                size: 200,
+                width: 1920,
+                height: 1080,
+            },
+        ];
+
+        // 在途打开按旧偏好选到 720P。
+        let old_quality = target
+            .select("720P", false)
+            .map(|(_, _, name)| name)
+            .expect("720P must be selectable");
+        assert_eq!(old_quality, "720P");
+
+        // 打开中切换到 1080P：必须重启，而不是静默丢弃变更。
+        let new_quality = target.select("1080P", false).map(|(_, _, name)| name);
+        assert_eq!(
+            pending_quality_decision(&old_quality, new_quality.as_deref()),
+            PendingQualityDecision::Restart
+        );
+        // 偏好变化但回落到同一档：保留在途打开，不无谓重启。
+        assert_eq!(
+            pending_quality_decision("720P", Some("720P")),
+            PendingQualityDecision::Keep
+        );
+        // 无可用档位：仍需重启以走失败/重试路径。
+        assert_eq!(
+            pending_quality_decision("720P", None),
+            PendingQualityDecision::Restart
+        );
+
+        let mut gen = OpenGeneration::default();
+        let old_gen = gen.start();
+        let switch_at = Instant::now();
+        let pending = PendingOpen {
+            gen: old_gen,
+            item: target.clone(),
+            idx: Some(3),
+            start_ms: 12_345,
+            retried: true,
+            switch_cmd_at: Some(switch_at),
+            selected_quality: old_quality,
+        };
+
+        // 重启沿用目标索引/起播位置/重试标记/切换计时，并按新清晰度重新选档。
+        let (restarted_item, idx, start_ms, retried, switch_cmd_at) =
+            pending_restart_target(&pending);
+        assert_eq!(restarted_item.id, "v1");
+        assert_eq!(idx, Some(3));
+        assert_eq!(start_ms, 12_345);
+        assert!(retried);
+        assert_eq!(switch_cmd_at, Some(switch_at));
+        assert_eq!(
+            restarted_item
+                .select("1080P", false)
+                .map(|(_, _, name)| name)
+                .as_deref(),
+            Some("1080P")
+        );
+
+        // 取消旧代次后重新 start：旧结果过期丢弃，新代次成为唯一有效打开。
+        gen.cancel();
+        let new_gen = gen.start();
+        assert!(
+            !gen.take_if_current(old_gen),
+            "cancelled pending open must be discarded"
+        );
+        assert!(gen.take_if_current(new_gen));
     }
 
     #[test]

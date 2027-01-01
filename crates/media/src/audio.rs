@@ -85,7 +85,7 @@ impl PcmAudioDecoder {
             let _ = MFStartup(0x0002_0070, MFSTARTUP_FULL);
             let url = HSTRING::from(location);
             let reader = MFCreateSourceReaderFromURL(&url, None)
-                .map_err(|e| MediaError::Msg(format!("source reader: {e}")))?;
+                .map_err(|e| MediaError::Msg(format!("audio source reader: {e}")))?;
             reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
             reader.SetStreamSelection(MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32, true)?;
             let mt: IMFMediaType = MFCreateMediaType()?;
@@ -101,7 +101,7 @@ impl PcmAudioDecoder {
             )?;
             reader
                 .SetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32, None, &mt)
-                .map_err(|e| MediaError::Msg(format!("output type: {e}")))?;
+                .map_err(|e| MediaError::Msg(format!("audio output type: {e}")))?;
             Ok(Self { reader })
         }
     }

@@ -28,7 +28,10 @@ fn probe_hevc_hardware() -> bool {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let _ = MFStartup(MF_VERSION, MFSTARTUP_FULL);
 
-        let output = MFT_REGISTER_TYPE_INFO {
+        // 硬件解码器注册的是输入子类型（MFVideoFormat_HEVC 作为 pInputType）；
+        // windows 0.101 的 MFTEnumEx 第 3 参为 pinputtype、第 4 参为 poutputtype。
+        // 之前误把 HEVC 当作输出类型查询，导致硬件 HEVC 解码器始终枚举为空。
+        let input = MFT_REGISTER_TYPE_INFO {
             guidMajorType: MFMediaType_Video,
             guidSubtype: MFVideoFormat_HEVC,
         };
@@ -38,8 +41,8 @@ fn probe_hevc_hardware() -> bool {
         let result = MFTEnumEx(
             MFT_CATEGORY_VIDEO_DECODER,
             flags,
+            Some(&input),
             None,
-            Some(&output),
             &mut activates,
             &mut count,
         );

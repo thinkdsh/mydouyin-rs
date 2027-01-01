@@ -14,17 +14,28 @@ fn main() {
         match args[i].as_str() {
             "--config-dir" => {
                 i += 1;
-                config_dir = args.get(i).map(PathBuf::from);
+                let Some(value) = args.get(i) else {
+                    eprintln!("missing value for --config-dir");
+                    std::process::exit(2);
+                };
+                config_dir = Some(PathBuf::from(value));
             }
             "--shot" => {
                 i += 1;
-                shot = args.get(i).map(PathBuf::from);
+                let Some(value) = args.get(i) else {
+                    eprintln!("missing value for --shot");
+                    std::process::exit(2);
+                };
+                shot = Some(PathBuf::from(value));
             }
             "-h" | "--help" => {
                 println!("usage: mydouyin-rs [--config-dir <dir>] [--shot <out.png>]");
                 return;
             }
-            _ => {}
+            other => {
+                eprintln!("unknown argument: {other}");
+                std::process::exit(2);
+            }
         }
         i += 1;
     }

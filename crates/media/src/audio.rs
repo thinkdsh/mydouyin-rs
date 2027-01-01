@@ -59,7 +59,7 @@ fn wait_while_stalled(
         }
         Some(since) if now.saturating_duration_since(since) >= stall_timeout => {
             Err(MediaError::Msg(format!(
-                "audio: WASAPI buffer stalled for {:.1}s",
+                "WASAPI buffer stalled for {:.1}s",
                 now.saturating_duration_since(since).as_secs_f64()
             )))
         }
@@ -85,7 +85,7 @@ impl PcmAudioDecoder {
             let _ = MFStartup(0x0002_0070, MFSTARTUP_FULL);
             let url = HSTRING::from(location);
             let reader = MFCreateSourceReaderFromURL(&url, None)
-                .map_err(|e| MediaError::Msg(format!("audio source reader: {e}")))?;
+                .map_err(|e| MediaError::Msg(format!("source reader: {e}")))?;
             reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
             reader.SetStreamSelection(MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32, true)?;
             let mt: IMFMediaType = MFCreateMediaType()?;
@@ -101,7 +101,7 @@ impl PcmAudioDecoder {
             )?;
             reader
                 .SetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32, None, &mt)
-                .map_err(|e| MediaError::Msg(format!("audio output type: {e}")))?;
+                .map_err(|e| MediaError::Msg(format!("output type: {e}")))?;
             Ok(Self { reader })
         }
     }
@@ -378,6 +378,8 @@ mod tests {
         // 超过阈值：返回错误，不再无限等待。
         let err = wait_while_stalled(&stop, &mut since, t0 + timeout, timeout).unwrap_err();
         assert!(err.to_string().contains("WASAPI"));
+        // 前缀由播放器统一添加，底层错误不得再带 `audio: `（避免重复 `audio: audio:`）。
+        assert!(!err.to_string().starts_with("audio:"));
     }
 
     fn pcm_bytes(samples: &[i16]) -> Vec<u8> {

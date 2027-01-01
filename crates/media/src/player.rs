@@ -703,6 +703,15 @@ enum AudioCommand {
     Seek(i64),
 }
 
+/// 运行期音频错误统一加 `audio:` 前缀；若底层错误文本已带该前缀则不重复添加。
+fn audio_error_message(err: &str) -> String {
+    if err.starts_with("audio:") {
+        err.to_string()
+    } else {
+        format!("audio: {err}")
+    }
+}
+
 fn run_audio(
     url: String,
     initial_start_ms: i64,
@@ -714,7 +723,7 @@ fn run_audio(
 ) {
     if let Err(e) = audio_main(&url, initial_start_ms, &cmd_rx, &shared, &ready_tx) {
         // 运行期音频错误：向会话上报（视频继续静音播放），不使进程崩溃。
-        let _ = evt_tx.send(PlayerEvent::Error(format!("audio: {e}")));
+        let _ = evt_tx.send(PlayerEvent::Error(audio_error_message(&e.to_string())));
     }
     let _ = done_tx.send(());
 }
@@ -929,6 +938,19 @@ mod tests {
         assert_eq!(s.gain(), 0.0);
         s.set_rate(f32::NAN);
         assert_eq!(s.rate(), 1.0);
+    }
+
+    #[test]
+    fn audio_error_prefix_is_not_duplicated() {
+        assert_eq!(
+            audio_error_message("WASAPI stalled"),
+            "audio: WASAPI stalled"
+        );
+        assert_eq!(
+            audio_error_message("audio: already prefixed"),
+            "audio: already prefixed"
+        );
+        assert_eq!(audio_error_message("audio: stalled"), "audio: stalled");
     }
 
     #[test]

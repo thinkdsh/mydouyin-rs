@@ -429,10 +429,9 @@ impl MydouyinApp {
             let screen = ctx.content_rect();
             p.y >= screen.max.y - BOTTOM_HOVER_PX
         });
-        if hovering_bottom
-            || !self.playing
-            || self.ended
-            || self.show_settings
+        // 设置/历史/账号/导入/登录提示/验证/错误横幅/评论/弹幕输入任一打开时，
+        // 控制条必须常显，不能被空闲定时器隐藏。
+        let panel_or_modal_open = self.show_settings
             || self.show_history
             || self.show_account_panel
             || self.show_import_dialog
@@ -442,28 +441,21 @@ impl MydouyinApp {
             || self.verify_message.is_some()
             || self.error_banner.is_some()
             || self.comments.open
-            || self.danmaku.composer_open
-        {
+            || self.danmaku.composer_open;
+        if hovering_bottom || !self.playing || self.ended || panel_or_modal_open {
             self.controls_visible = true;
             if hovering_bottom || !self.playing || self.ended {
                 self.last_activity = now;
             }
         }
-        if self.playing
-            && !self.ended
-            && !hovering_bottom
-            && !self.show_settings
-            && !self.show_history
-            && !self.show_account_panel
-            && !self.show_import_dialog
-            && !self.login_busy
-            && self.login_message.is_none()
-            && !self.verify_active
-            && self.verify_message.is_none()
-            && !self.comments.open
-            && !self.danmaku.composer_open
-            && now.duration_since(self.last_activity) > OVERLAY_IDLE
-        {
+        if overlay_should_hide(
+            self.playing,
+            self.ended,
+            hovering_bottom,
+            panel_or_modal_open,
+            now.duration_since(self.last_activity),
+            OVERLAY_IDLE,
+        ) {
             self.controls_visible = false;
         }
         // 截图模式强制显示控制条，确保截图包含视频与控件。
@@ -728,8 +720,15 @@ impl MydouyinApp {
                                 })
                                 .inner;
                             if vresp.changed() {
+                                // 拖动期间仅本地显示音量，不逐帧提交 SetVolume。
                                 self.volume = volume;
-                                cmds.push(UiCommand::SetVolume(volume));
+                            }
+                            if slider_should_commit(
+                                vresp.drag_stopped(),
+                                vresp.changed(),
+                                vresp.dragged(),
+                            ) {
+                                cmds.push(UiCommand::SetVolume(self.volume));
                             }
 
                             // 循环单集。
@@ -1274,6 +1273,25 @@ fn comments_toggle(open: bool) -> (bool, UiCommand) {
     (next, cmd)
 }
 
+/// 音量滑块是否应提交 `SetVolume`：拖动释放（`drag_stopped`）或非拖动的直接点击变更
+/// （`changed && !dragged`）；拖动过程中的逐帧 `changed` 只更新本地显示。
+fn slider_should_commit(drag_stopped: bool, changed: bool, dragged: bool) -> bool {
+    drag_stopped || (changed && !dragged)
+}
+
+/// 叠加控制条是否应被空闲定时器隐藏：仅当播放中、未结束、未悬停底部、无任何面板/模态
+/// 打开且空闲时长超过阈值时才隐藏。
+fn overlay_should_hide(
+    playing: bool,
+    ended: bool,
+    hovering_bottom: bool,
+    panel_or_modal_open: bool,
+    idle_elapsed: Duration,
+    overlay_idle: Duration,
+) -> bool {
+    playing && !ended && !hovering_bottom && !panel_or_modal_open && idle_elapsed > overlay_idle
+}
+
 /// 验证模态正文（hint + 可选场景）；纯映射便于单测。
 fn verify_modal_lines(hint: Option<&str>, scene: Option<&str>) -> Vec<String> {
     let mut lines = Vec::new();
@@ -1362,6 +1380,45 @@ mod tests {
             verify_modal_lines(Some(" hint "), None),
             vec!["hint".to_string()]
         );
+    }
+
+    #[test]
+    fn volume_slider_only_commits_on_drag_stop_or_direct_change() {
+        // 拖动中逐帧 changed 不提交。
+        assert!(!slider_should_commit(false, true, true));
+        assert!(!slider_should_commit(false, false, true));
+        // 拖动释放提交。
+        assert!(slider_should_commit(true, false, false));
+        assert!(slider_should_commit(true, true, false));
+        // 直接点击滑块（无拖动）提交。
+        assert!(slider_should_commit(false, true, false));
+        // 无交互不提交。
+        assert!(!slider_should_commit(false, false, false));
+    }
+
+    #[test]
+    fn overlay_idle_hide_is_blocked_by_panels_and_modals() {
+        let idle = Duration::from_secs(10);
+        let limit = Duration::from_secs(3);
+        // 正常播放空闲超时隐藏。
+        assert!(overlay_should_hide(true, false, false, false, idle, limit));
+        // 未超时不隐藏。
+        assert!(!overlay_should_hide(
+            true,
+            false,
+            false,
+            false,
+            Duration::from_millis(500),
+            limit
+        ));
+        // 设置/历史/错误/验证/账号等面板打开时不隐藏（即便空闲超时）。
+        assert!(!overlay_should_hide(true, false, false, true, idle, limit));
+        // 暂停/结束/悬停底部不隐藏。
+        assert!(!overlay_should_hide(
+            false, false, false, false, idle, limit
+        ));
+        assert!(!overlay_should_hide(true, true, false, false, idle, limit));
+        assert!(!overlay_should_hide(true, false, true, false, idle, limit));
     }
 
     #[test]

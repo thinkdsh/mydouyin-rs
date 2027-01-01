@@ -6,6 +6,8 @@
 #[cfg(windows)]
 pub mod audio;
 
+pub mod codec;
+
 #[cfg(windows)]
 pub mod mf;
 

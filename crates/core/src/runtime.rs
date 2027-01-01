@@ -492,6 +492,95 @@ pub fn history_result_is_current(result_gen: u64, nav_gen: u64) -> bool {
     result_gen == nav_gen
 }
 
+/// 导航方向在无目标时的行为：无论是否到达队首/队尾，只有向前（Next）才拉取下一页；
+/// `Prev` 在队首绝不触发 feed fetch。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NextPrevAction {
+    Switch,
+    FetchFeed,
+    Ignore,
+}
+
+pub fn next_prev_action(has_target: bool, dir: i32) -> NextPrevAction {
+    if has_target {
+        NextPrevAction::Switch
+    } else if dir > 0 {
+        NextPrevAction::FetchFeed
+    } else {
+        NextPrevAction::Ignore
+    }
+}
+
+/// 周期进度持久化闸门：仅在实际播放（playing && !ended）、距上次保存达到间隔且
+/// 位置发生改变时才写历史库（避免暂停/结束状态每 2s 重复 upsert/广播）。
+pub fn progress_should_persist(
+    playing: bool,
+    ended: bool,
+    since_last_save: Duration,
+    interval: Duration,
+    position_ms: i64,
+    last_saved_position_ms: i64,
+) -> bool {
+    playing && !ended && since_last_save >= interval && position_ms != last_saved_position_ms
+}
+
+/// 冷启动/切视频异步打开播放器的代数跟踪：
+/// - `start()` 生成新的最新代次（旧代次结果自动过期；打开中收到 Next 再次 start 即取消旧目标）；
+/// - `take_if_current(gen)` 仅接受仍为最新的结果并清空 pending；
+/// - `cancel()` 使所有在途结果过期（Shutdown/清理/预热晋级）。
+#[derive(Debug, Default)]
+struct OpenGeneration {
+    next: u64,
+    pending: Option<u64>,
+}
+
+impl OpenGeneration {
+    fn start(&mut self) -> u64 {
+        self.next = self.next.wrapping_add(1);
+        self.pending = Some(self.next);
+        self.next
+    }
+
+    fn cancel(&mut self) {
+        self.pending = None;
+    }
+
+    fn take_if_current(&mut self, gen: u64) -> bool {
+        if self.pending == Some(gen) {
+            self.pending = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// 读取验证窗口关闭/读取完成后是否回填未标记的弹幕窗口：
+/// - 窗口关闭（`ok=true`）时不立即回填，避免用户未通过验证时关闭窗口立刻再次弹验证；
+/// - 仅当验证后的重试读取成功（`verified && Ok`）才回填未标记窗口（不重置已请求记录）；
+/// - 验证未完成/失败仅补拉未标记窗口，不重置记录。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DanmakuBackfill {
+    None,
+    UnmarkedWindows,
+}
+
+pub fn read_verify_danmaku_backfill(ok: bool) -> DanmakuBackfill {
+    if ok {
+        DanmakuBackfill::None
+    } else {
+        DanmakuBackfill::UnmarkedWindows
+    }
+}
+
+pub fn read_done_danmaku_backfill(verified: bool, result_ok: bool) -> DanmakuBackfill {
+    if read_done_extends_window(verified, result_ok) {
+        DanmakuBackfill::UnmarkedWindows
+    } else {
+        DanmakuBackfill::None
+    }
+}
+
 /// 后台自动起播/自动连播闸门：存在未完成的 `PlayHistory` 请求时让位给用户点播。
 /// `queued_history` 表示已排队但尚未发起详情抓取；`inflight_history_gen` 为在飞
 /// `PlayHistory` 详情抓取的导航代次（仅当等于 `nav_gen` 时仍有效）。
@@ -1343,6 +1432,11 @@ enum InternalEvent {
         result: Result<Vec<u8>, String>,
         verified: bool,
     },
+    /// 后台线程已完成（或失败）冷打开播放器：core 按代数丢弃过期结果，成功则接管 Player。
+    PlayerOpened {
+        gen: u64,
+        result: Result<Player, String>,
+    },
     /// 后台公共图片下载完成（bytes 为空表示失败）。
     ImageDone { url: String, bytes: Vec<u8> },
 }
@@ -1929,12 +2023,25 @@ struct CurrentPlayback {
     retried: bool,
     last_position_ms: i64,
     last_saved_at: Instant,
+    /// 上次成功持久化的播放位置（位置未变化时不重复写库）。
+    last_saved_position_ms: i64,
     started_at: Instant,
     selected_quality: String,
     meta: Option<PlayerMeta>,
     video_started_sent: bool,
     duration_ms: i64,
     resumed_from_ms: i64,
+}
+
+/// 冷启动/切视频的在途播放器打开请求（结果经 [`InternalEvent::PlayerOpened`] 回 core）。
+struct PendingOpen {
+    gen: u64,
+    item: FeedItem,
+    idx: Option<usize>,
+    start_ms: i64,
+    retried: bool,
+    switch_cmd_at: Option<Instant>,
+    selected_quality: String,
 }
 
 /// 当前视频的互动写请求元数据（不进入 `InteractionSnapshot`）。
@@ -1984,6 +2091,11 @@ struct CoreState {
     ended: bool,
     /// 非预热切视频的命令接收时刻，用于首个 `Frame` 到达时记录 `switch_ms`。
     pending_switch: Option<Instant>,
+    /// 非预热冷打开播放器的代数跟踪与在途请求（异步打开，不阻塞 core 线程）。
+    open_gen: OpenGeneration,
+    pending_open: Option<PendingOpen>,
+    /// 退出标志：Shutdown 后后台打开线程自行丢弃迟到结果，避免阻塞 core 退出。
+    shutdown_flag: Arc<AtomicBool>,
     /// 播放导航代次：每开始一次新的选片（Next/Prev/PlayHistory/ReloadFeed）递增，
     /// 用于丢弃过期的异步详情结果。
     nav_gen: u64,
@@ -2097,6 +2209,9 @@ impl CoreState {
             playing: false,
             ended: false,
             pending_switch: None,
+            open_gen: OpenGeneration::default(),
+            pending_open: None,
+            shutdown_flag: Arc::new(AtomicBool::new(false)),
             nav_gen: 0,
             account_store,
             accounts,
@@ -2853,6 +2968,9 @@ impl CoreState {
                     result,
                     verified,
                 }) => self.handle_read_done(&session, generation, purpose, result, verified),
+                Ok(InternalEvent::PlayerOpened { gen, result }) => {
+                    self.handle_player_opened(gen, result)
+                }
                 Ok(InternalEvent::ImageDone { url, bytes }) => self.handle_image_done(url, bytes),
                 Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
             }
@@ -3240,13 +3358,12 @@ impl CoreState {
                 message: Some(message.unwrap_or_else(|| MSG_VERIFY_INCOMPLETE.to_string())),
             });
         }
-        if ok {
-            // 验证窗口已正常关闭：清除当前视频已请求窗口记录并按当前进度回填，
-            // 使验证期间失败/被跳过的窗口可重新拉取。
-            self.resume_danmaku_after_auth();
-        } else {
-            // 验证未完成：不重置已请求记录（避免立即再次弹出验证），仅补拉未标记窗口。
-            self.maybe_fetch_danmaku();
+        // 验证窗口关闭（ok=true）后不立即重置/回填弹幕：若用户未真正通过验证，重试读取
+        // 会再次触发验证，立即回填会造成验证弹窗循环。回填延后到 ReadDone(verified && Ok)；
+        // 验证未完成时只补拉未标记窗口（不重置已请求记录）。
+        match read_verify_danmaku_backfill(ok) {
+            DanmakuBackfill::None => {}
+            DanmakuBackfill::UnmarkedWindows => self.maybe_fetch_danmaku(),
         }
     }
 
@@ -3273,7 +3390,12 @@ impl CoreState {
         if read_done_extends_window(verified, result.is_ok()) {
             self.extend_on_page_window(Instant::now());
         }
+        let backfill = read_done_danmaku_backfill(verified, result.is_ok());
         self.push_read_result(purpose, result);
+        // 验证后的重试读取成功：按当前进度回填验证期间未标记的弹幕窗口（不重置已请求记录）。
+        if backfill == DanmakuBackfill::UnmarkedWindows {
+            self.maybe_fetch_danmaku();
+        }
     }
 
     /// 写成功后的统一收尾（按 `ctx` 应用乐观状态/权威值并广播 `Interaction`/评论赞事件）。
@@ -4642,6 +4764,7 @@ impl CoreState {
                 self.broadcast_settings();
                 self.drop_warm();
                 self.rebuild_queue(None);
+                self.after_queue_change();
             }
             UiCommand::SetSkipLive(skip) => {
                 self.settings.skip_live = skip;
@@ -4650,6 +4773,7 @@ impl CoreState {
                 self.broadcast_settings();
                 self.drop_warm();
                 self.rebuild_queue(None);
+                self.after_queue_change();
             }
             UiCommand::SetPrefetch(enabled) => {
                 self.settings.prefetch = enabled;
@@ -4665,6 +4789,7 @@ impl CoreState {
                 self.settings = self.settings.normalized();
                 self.persist_settings();
                 self.broadcast_settings();
+                self.after_queue_change();
             }
             UiCommand::PlayHistory(aweme_id) => {
                 self.nav_gen = self.nav_gen.wrapping_add(1);
@@ -4757,14 +4882,23 @@ impl CoreState {
     }
 
     fn cmd_next_prev(&mut self, dir: i32, cmd_at: Instant) {
-        if let Some(idx) = self.next_index(dir) {
-            self.switch_to_index(idx, cmd_at, true, true);
-            return;
-        }
-        // 队列该方向没有可播条目：记录待推进方向并拉取下一页。
-        self.pending_advance = Some(dir);
-        if !self.fetch_pending && !self.reload_queued {
-            self.start_feed_fetch();
+        let idx = self.next_index(dir);
+        match next_prev_action(idx.is_some(), dir) {
+            NextPrevAction::Switch => {
+                if let Some(idx) = idx {
+                    self.switch_to_index(idx, cmd_at, true, true);
+                }
+            }
+            NextPrevAction::FetchFeed => {
+                // 队列前方（Next）没有可播条目：记录待推进方向并拉取下一页。
+                self.pending_advance = Some(dir);
+                if !self.fetch_pending && !self.reload_queued {
+                    self.start_feed_fetch();
+                }
+            }
+            NextPrevAction::Ignore => {
+                // Prev 在队首（或无效方向）：不拉取推荐流。
+            }
         }
     }
 
@@ -4802,12 +4936,13 @@ impl CoreState {
             return;
         };
         let new_quality = item
-            .select(&self.settings.quality, false)
+            .select(&self.settings.quality, media_hevc_ok())
             .map(|(_, _, name)| name);
         if new_quality.as_deref() == Some(quality.as_str()) {
             return;
         }
         self.drop_warm();
+        self.cancel_pending_open();
         let Some(cur) = self.current.take() else {
             return;
         };
@@ -4818,8 +4953,7 @@ impl CoreState {
             cur.duration_ms,
             cur.last_position_ms,
         );
-        cur.player.send(PlayerCommand::Stop);
-        drop(cur.player);
+        stop_player_off_core(cur.player);
         self.playing = false;
         self.ended = false;
         self.pending_switch = None;
@@ -4838,11 +4972,13 @@ impl CoreState {
         if save_progress(&self.history, &self.evt_tx, &item, duration_ms, position_ms) {
             if let Some(cur) = self.current.as_mut() {
                 cur.last_saved_at = Instant::now();
+                cur.last_saved_position_ms = position_ms;
             }
         }
     }
 
     fn save_and_stop_current(&mut self) {
+        self.cancel_pending_open();
         if let Some(cur) = self.current.take() {
             save_progress(
                 &self.history,
@@ -4851,8 +4987,7 @@ impl CoreState {
                 cur.duration_ms,
                 cur.last_position_ms,
             );
-            cur.player.send(PlayerCommand::Stop);
-            drop(cur.player);
+            stop_player_off_core(cur.player);
         }
         self.playing = false;
         self.ended = false;
@@ -4960,6 +5095,7 @@ impl CoreState {
         self.pending_advance = None;
         if allow_warm && self.warm.as_ref().is_some_and(|w| w.item.id == target.id) {
             if let Some(warm) = self.warm.take() {
+                self.cancel_pending_open();
                 self.promote_warm(idx, cmd_at, warm, log_switch);
                 return;
             }
@@ -4971,6 +5107,11 @@ impl CoreState {
         self.begin_play(target, Some(idx), start_ms, false, switch_at);
     }
 
+    fn cancel_pending_open(&mut self) {
+        self.open_gen.cancel();
+        self.pending_open = None;
+    }
+
     fn begin_play(
         &mut self,
         item: FeedItem,
@@ -4979,11 +5120,14 @@ impl CoreState {
         retried: bool,
         switch_cmd_at: Option<Instant>,
     ) {
+        // 新的目标/重试使之前仍在途的打开结果过期。
+        self.cancel_pending_open();
         if item.is_live {
             self.fail_playback(idx, "直播暂不支持播放".to_string());
             return;
         }
-        let Some((url, backups, selected_quality)) = item.select(&self.settings.quality, false)
+        let Some((url, backups, selected_quality)) =
+            item.select(&self.settings.quality, media_hevc_ok())
         else {
             self.on_play_failed(
                 item,
@@ -5008,36 +5152,113 @@ impl CoreState {
             // 单集循环由编排层在 Ended 时处理，保证 ToggleLoop 即时生效。
             loop_one: false,
         };
-        match Player::start(&self.proxy, opts) {
+        // 冷打开不在 core 线程调用 `Player::start`：生成新代次并交给后台线程，
+        // 完成结果经 `InternalEvent::PlayerOpened` 回 core（旧代次/已取消结果丢弃）。
+        let gen = self.open_gen.start();
+        self.pending_open = Some(PendingOpen {
+            gen,
+            item,
+            idx,
+            start_ms,
+            retried,
+            switch_cmd_at,
+            selected_quality,
+        });
+        // 打开期间即占住目标索引，避免 feed 结果/队列重建把当前目标覆盖或重复起播。
+        if let Some(i) = idx {
+            self.current_index = Some(i);
+        }
+        self.playing = false;
+        self.ended = false;
+        self.pending_switch = None;
+        self.emit_playback_state();
+        let proxy = self.proxy.clone();
+        let tx = self.task_tx.clone();
+        let shutdown = self.shutdown_flag.clone();
+        let spawned = thread::Builder::new()
+            .name("mydouyin-open".to_string())
+            .spawn(move || {
+                let result = Player::start(&proxy, opts).map_err(|e| e.to_string());
+                if shutdown.load(Ordering::Relaxed) {
+                    // core 正在退出：直接在本后台线程 drop（off-core）。
+                    drop(result);
+                    return;
+                }
+                if let Err(err) = tx.send(InternalEvent::PlayerOpened { gen, result }) {
+                    // core 已退出：在该后台线程（off-core）安全 drop Player。
+                    drop(err.0);
+                }
+            });
+        if let Err(e) = spawned {
+            // 线程启动失败：按一次普通打开失败处理（保留 detail 刷新重试一次逻辑）。
+            self.open_gen.cancel();
+            if let Some(pending) = self.pending_open.take() {
+                self.on_play_failed(
+                    pending.item,
+                    pending.idx,
+                    pending.start_ms,
+                    pending.retried,
+                    format!("起播失败: {e}"),
+                );
+            }
+        }
+    }
+
+    /// 后台打开完成：仅接受当前代次的结果；过期/取消结果在有界外线程丢弃 Player。
+    fn handle_player_opened(&mut self, gen: u64, result: Result<Player, String>) {
+        if !self.open_gen.take_if_current(gen) {
+            discard_player_result(result);
+            return;
+        }
+        let Some(pending) = self.pending_open.take() else {
+            discard_player_result(result);
+            return;
+        };
+        if pending.gen != gen {
+            discard_player_result(result);
+            return;
+        }
+        match result {
             Ok(player) => {
+                // 打开期间设置可能已变化：接管后立即同步当前倍速/音量/静音。
+                player.send(PlayerCommand::SetRate(self.settings.default_rate));
+                player.send(PlayerCommand::SetVolume(self.settings.volume));
+                player.send(PlayerCommand::SetMuted(self.settings.muted));
                 let now = Instant::now();
-                let duration_ms = item.duration_ms;
-                let interaction_item = item.clone();
+                let duration_ms = pending.item.duration_ms;
+                let interaction_item = pending.item.clone();
                 self.current = Some(CurrentPlayback {
-                    item,
+                    item: pending.item,
                     player,
-                    retried,
-                    last_position_ms: start_ms,
+                    retried: pending.retried,
+                    last_position_ms: pending.start_ms,
                     last_saved_at: now,
+                    last_saved_position_ms: pending.start_ms,
                     started_at: now,
-                    selected_quality,
+                    selected_quality: pending.selected_quality,
                     meta: None,
                     video_started_sent: false,
                     duration_ms,
-                    resumed_from_ms: start_ms,
+                    resumed_from_ms: pending.start_ms,
                 });
-                if let Some(i) = idx {
+                if let Some(i) = pending.idx {
                     self.current_index = Some(i);
                 }
                 self.begin_interaction(&interaction_item);
                 self.playing = true;
                 self.ended = false;
                 self.exhaustion_notified = false;
-                self.pending_switch = switch_cmd_at;
+                self.pending_switch = pending.switch_cmd_at;
                 self.emit_playback_state();
             }
             Err(e) => {
-                self.on_play_failed(item, idx, start_ms, retried, format!("起播失败: {e}"));
+                self.on_play_failed(
+                    pending.item,
+                    pending.idx,
+                    pending.start_ms,
+                    pending.retried,
+                    format!("起播失败: {e}"),
+                );
             }
         }
     }
@@ -5098,8 +5319,7 @@ impl CoreState {
             cur.duration_ms,
             cur.last_position_ms,
         );
-        cur.player.send(PlayerCommand::Stop);
-        drop(cur.player);
+        stop_player_off_core(cur.player);
         let idx = self.current_index;
         let position_ms = cur.last_position_ms;
         let retried = cur.retried;
@@ -5116,12 +5336,11 @@ impl CoreState {
             started_at,
         } = warm;
         let selected_quality = item
-            .select(&self.settings.quality, false)
+            .select(&self.settings.quality, media_hevc_ok())
             .map(|(_, _, name)| name)
             .unwrap_or_else(|| "智能".to_string());
         let start_ms = self.start_ms_for(&item);
-        let old = self.current.take();
-        if let Some(cur) = old.as_ref() {
+        if let Some(cur) = self.current.take() {
             save_progress(
                 &self.history,
                 &self.evt_tx,
@@ -5129,7 +5348,7 @@ impl CoreState {
                 cur.duration_ms,
                 cur.last_position_ms,
             );
-            cur.player.send(PlayerCommand::Stop);
+            stop_player_off_core(cur.player);
         }
         let now = Instant::now();
         let duration_ms = if meta.duration_ms > 0 {
@@ -5144,6 +5363,7 @@ impl CoreState {
             retried: false,
             last_position_ms: start_ms,
             last_saved_at: now,
+            last_saved_position_ms: start_ms,
             started_at: now,
             selected_quality: selected_quality.clone(),
             meta: Some(meta.clone()),
@@ -5188,7 +5408,6 @@ impl CoreState {
                 started_at.elapsed().as_millis()
             );
         }
-        drop(old);
     }
 
     // --- 当前播放器事件 -----------------------------------------------------
@@ -5276,10 +5495,18 @@ impl CoreState {
         });
         // 播放进度推进时预取当前/下一弹幕窗口（已请求窗口跳过，不阻塞 core）。
         self.maybe_fetch_danmaku();
-        let due = self
-            .current
-            .as_ref()
-            .is_some_and(|c| c.last_saved_at.elapsed() >= PROGRESS_SAVE_INTERVAL);
+        // 仅在播放中、位置变化且达到保存间隔时持久化：暂停/结束（仍会收到 250ms
+        // Progress 事件）不再每 2s 重复 upsert 与广播 History。
+        let due = self.current.as_ref().is_some_and(|c| {
+            progress_should_persist(
+                self.playing,
+                self.ended,
+                c.last_saved_at.elapsed(),
+                PROGRESS_SAVE_INTERVAL,
+                position_ms,
+                c.last_saved_position_ms,
+            )
+        });
         if due {
             if let Some((item, dur)) = self
                 .current
@@ -5289,6 +5516,7 @@ impl CoreState {
                 if save_progress(&self.history, &self.evt_tx, &item, dur, position_ms) {
                     if let Some(cur) = self.current.as_mut() {
                         cur.last_saved_at = Instant::now();
+                        cur.last_saved_position_ms = position_ms;
                     }
                 }
             }
@@ -5318,6 +5546,7 @@ impl CoreState {
         }
         if let Some(cur) = self.current.as_mut() {
             cur.last_saved_at = Instant::now();
+            cur.last_saved_position_ms = cur.last_position_ms;
         }
         if self.settings.loop_one {
             if let Some(cur) = self.current.as_mut() {
@@ -5373,6 +5602,11 @@ impl CoreState {
 
     /// 队列无片可播时发送一次固定文案的 `CoreEvent::Error`（同一耗尽周期不重复刷屏）。
     fn check_exhausted(&mut self) {
+        // 推荐流仍有在飞抓取/等待重抓时不判定耗尽，避免过滤开关/自动连播切换时
+        // 在首屏结果返回前误报“暂无可用视频”。
+        if self.fetch_pending || self.reload_queued {
+            return;
+        }
         if self.history_request_pending()
             || self.retry_context.is_some()
             || self.detail_inflight.is_some()
@@ -5521,6 +5755,7 @@ impl CoreState {
             }
         }
         if self.current.is_none()
+            && self.pending_open.is_none()
             && self.current_index.is_none()
             && self.retry_context.is_none()
             && !self.history_request_pending()
@@ -5581,7 +5816,7 @@ impl CoreState {
         if target.is_live {
             return;
         }
-        let Some((url, backups, _)) = target.select(&self.settings.quality, false) else {
+        let Some((url, backups, _)) = target.select(&self.settings.quality, media_hevc_ok()) else {
             return;
         };
         let start_ms = self.start_ms_for(&target);
@@ -5657,8 +5892,11 @@ impl CoreState {
         let mut drop_it = false;
         if let Some(warm) = self.warm.as_ref() {
             while let Some(evt) = warm.player.try_recv() {
-                if matches!(evt, PlayerEvent::Error(_)) {
+                if warm_event_is_fatal(&evt) {
                     drop_it = true;
+                } else if let PlayerEvent::Error(msg) = evt {
+                    // 运行期音频错误只降级静音视频，不丢弃预热会话。
+                    eprintln!("warm non-fatal player error ignored: {msg}");
                 }
             }
         }
@@ -5875,6 +6113,15 @@ impl CoreState {
     // --- 生命周期 -----------------------------------------------------------
 
     fn cleanup(&mut self) {
+        // 关闭时取消在途冷打开，并把已到达的打开结果（含 Player）在有界外线程丢弃，
+        // 避免 core 退出时阻塞或泄漏线程/音频端点。
+        self.shutdown_flag.store(true, Ordering::Relaxed);
+        self.cancel_pending_open();
+        while let Ok(evt) = self.task_rx.try_recv() {
+            if let InternalEvent::PlayerOpened { result, .. } = evt {
+                discard_player_result(result);
+            }
+        }
         if let Some(cur) = self.current.take() {
             save_progress(
                 &self.history,
@@ -5892,6 +6139,40 @@ impl CoreState {
         if let Err(e) = self.settings.save(&self.settings_path()) {
             eprintln!("save settings failed: {e}");
         }
+    }
+}
+
+/// 当前机器是否具备硬件 HEVC 解码能力（OnceLock 缓存；失败安全回退 `false`）。
+fn media_hevc_ok() -> bool {
+    mydouyin_media::codec::hevc_hardware_available()
+}
+
+/// 预热播放器事件是否致命：运行期 `audio:` 错误仅降级静音，视频/打开等错误才丢弃预热。
+fn warm_event_is_fatal(evt: &PlayerEvent) -> bool {
+    matches!(evt, PlayerEvent::Error(msg) if is_fatal_player_error(msg))
+}
+
+/// 发送 Stop 后在后台线程 drop 播放器：避免旧 Player 的有界等待（最长 2.5s）阻塞 core 线程。
+fn stop_player_off_core(player: Player) {
+    player.send(PlayerCommand::Stop);
+    let spawned = thread::Builder::new()
+        .name("mydouyin-stop".to_string())
+        .spawn(move || drop(player));
+    if let Err(e) = spawned {
+        eprintln!("stop player thread spawn failed: {e}");
+    }
+}
+
+/// 在后台线程丢弃过期/取消的打开结果（含已创建的 Player），不阻塞 core 线程。
+fn discard_player_result(result: Result<Player, String>) {
+    let Ok(player) = result else {
+        return;
+    };
+    let spawned = thread::Builder::new()
+        .name("mydouyin-drop".to_string())
+        .spawn(move || drop(player));
+    if let Err(e) = spawned {
+        eprintln!("discard player thread spawn failed: {e}");
     }
 }
 
@@ -5919,6 +6200,9 @@ fn build_warm(
         let wait = (deadline - now).min(META_TIMEOUT_POLL);
         match player.recv_timeout(wait) {
             Ok(PlayerEvent::Ready(meta)) => break meta,
+            Ok(PlayerEvent::Error(e)) if !is_fatal_player_error(&e) => {
+                eprintln!("warm non-fatal player error ignored: {e}");
+            }
             Ok(PlayerEvent::Error(e)) => return Err(e),
             Ok(PlayerEvent::Ended) => return Err("ended before ready".to_string()),
             Ok(_) => {}
@@ -5939,6 +6223,9 @@ fn build_warm(
         let wait = (deadline - now).min(META_TIMEOUT_POLL);
         match player.recv_timeout(wait) {
             Ok(PlayerEvent::Frame(frame)) => break Arc::new(frame),
+            Ok(PlayerEvent::Error(e)) if !is_fatal_player_error(&e) => {
+                eprintln!("warm non-fatal player error ignored: {e}");
+            }
             Ok(PlayerEvent::Error(e)) => return Err(e),
             Ok(PlayerEvent::Ended) => return Err("ended before first frame".to_string()),
             Ok(_) => {}
@@ -6105,6 +6392,85 @@ mod tests {
         assert!(is_fatal_player_error("video seek: seek failed"));
         assert!(is_fatal_player_error("open: network failed"));
         assert!(is_fatal_player_error("播放失败: open failed"));
+    }
+
+    #[test]
+    fn warm_audio_error_does_not_discard_prefetch_slot() {
+        // 预热播放器收到音频错误：非致命，不丢弃预热会话。
+        assert!(!warm_event_is_fatal(&PlayerEvent::Error(
+            "audio: WASAPI buffer stalled".to_string()
+        )));
+        // 视频/打开错误仍然致命，需要丢弃预热并退避重试。
+        assert!(warm_event_is_fatal(&PlayerEvent::Error(
+            "video: decoder failed".to_string()
+        )));
+        assert!(!warm_event_is_fatal(&PlayerEvent::Ended));
+        assert!(!warm_event_is_fatal(&PlayerEvent::Progress {
+            position_ms: 0,
+            duration_ms: 0,
+        }));
+    }
+
+    #[test]
+    fn prev_at_head_does_not_fetch_feed() {
+        // 队首/无当前目标按 Prev：忽略，不拉取推荐流。
+        assert_eq!(next_prev_action(false, -1), NextPrevAction::Ignore);
+        assert_eq!(next_prev_action(false, 0), NextPrevAction::Ignore);
+        // 队尾按 Next 仍触发补页拉取。
+        assert_eq!(next_prev_action(false, 1), NextPrevAction::FetchFeed);
+        // 有可播目标：直接切换。
+        assert_eq!(next_prev_action(true, 1), NextPrevAction::Switch);
+        assert_eq!(next_prev_action(true, -1), NextPrevAction::Switch);
+    }
+
+    #[test]
+    fn progress_persistence_only_while_playing_and_position_changed() {
+        let interval = PROGRESS_SAVE_INTERVAL;
+        // 正常播放且位置变化且到期：持久化。
+        assert!(progress_should_persist(
+            true, false, interval, interval, 5_000, 2_000
+        ));
+        // 暂停：即便到期且位置不同也不写库。
+        assert!(!progress_should_persist(
+            false, false, interval, interval, 5_000, 2_000
+        ));
+        // 已结束：不写库。
+        assert!(!progress_should_persist(
+            true, true, interval, interval, 5_000, 2_000
+        ));
+        // 未到保存间隔：不写库。
+        assert!(!progress_should_persist(
+            true,
+            false,
+            Duration::from_secs(1),
+            interval,
+            5_000,
+            2_000
+        ));
+        // 位置未变化（暂停中/重复 Progress）：不写库。
+        assert!(!progress_should_persist(
+            true, false, interval, interval, 2_000, 2_000
+        ));
+    }
+
+    #[test]
+    fn open_generation_discards_stale_and_cancels_on_next() {
+        let mut gen = OpenGeneration::default();
+        let first = gen.start();
+        // 打开中收到 Next：再次 start 生成新代次，旧目标结果失效。
+        let second = gen.start();
+        assert_ne!(first, second);
+        assert!(
+            !gen.take_if_current(first),
+            "stale open result must be discarded"
+        );
+        // 最新代次结果被接受，且重复到达不再接受。
+        assert!(gen.take_if_current(second));
+        assert!(!gen.take_if_current(second));
+        // cancel（Shutdown/清理）：在途结果全部过期。
+        let third = gen.start();
+        gen.cancel();
+        assert!(!gen.take_if_current(third));
     }
 
     #[test]
@@ -6550,6 +6916,30 @@ mod tests {
         assert!(!read_done_extends_window(false, false));
         assert!(read_done_extends_window(true, true));
         assert_eq!(MSG_VERIFY_WINDOW_CLOSED, "验证窗口已关闭，正在重试");
+    }
+
+    #[test]
+    fn danmaku_verify_backfill_waits_for_verified_success_not_window_close() {
+        // 验证窗口关闭（ok=true）后不立即回填，避免未通过验证时再次弹窗循环。
+        assert_eq!(read_verify_danmaku_backfill(true), DanmakuBackfill::None);
+        // 验证超时/失败：仅补拉未标记窗口（不重置已请求记录）。
+        assert_eq!(
+            read_verify_danmaku_backfill(false),
+            DanmakuBackfill::UnmarkedWindows
+        );
+        // 只有验证后的重试读取成功才回填未标记窗口。
+        assert_eq!(
+            read_done_danmaku_backfill(true, true),
+            DanmakuBackfill::UnmarkedWindows
+        );
+        assert_eq!(
+            read_done_danmaku_backfill(true, false),
+            DanmakuBackfill::None
+        );
+        assert_eq!(
+            read_done_danmaku_backfill(false, true),
+            DanmakuBackfill::None
+        );
     }
 
     #[test]

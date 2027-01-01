@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use windows::core::HSTRING;
+use windows::core::{GUID, HSTRING};
 use windows::Win32::Media::Audio::{
     eConsole, eRender, IAudioClient, IAudioRenderClient, IMMDeviceEnumerator, MMDeviceEnumerator,
     AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
@@ -24,7 +24,7 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
 };
 
-use crate::mf::MediaError;
+use crate::mf::{seek_prop, MediaError};
 
 const SAMPLE_RATE: u32 = 48_000;
 const CHANNELS: u16 = 2;
@@ -135,6 +135,18 @@ impl PcmAudioDecoder {
             }
         }
     }
+
+    /// 跳转到指定媒体时间（毫秒，负值按 0）并清空已缓冲的音频样本。
+    pub fn seek_ms(&self, ms: i64) -> Result<(), MediaError> {
+        let target = seek_prop(ms.max(0));
+        unsafe {
+            self.reader.SetCurrentPosition(&GUID::zeroed(), &target)?;
+            let _ = self
+                .reader
+                .Flush(MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32);
+        }
+        Ok(())
+    }
 }
 
 pub struct AudioOut {
@@ -210,14 +222,84 @@ impl AudioOut {
             let _ = self.client.Stop();
         }
     }
+
+    /// 暂停播放（停止音频引擎但不重置缓冲）。
+    pub fn pause(&self) {
+        unsafe {
+            let _ = self.client.Stop();
+        }
+    }
+
+    /// 从暂停恢复播放。
+    pub fn resume(&self) {
+        unsafe {
+            let _ = self.client.Start();
+        }
+    }
+
+    /// seek 后清空音频引擎缓冲并重新开始渲染。
+    pub fn reset(&self) {
+        unsafe {
+            let _ = self.client.Stop();
+            let _ = self.client.Reset();
+            let _ = self.client.Start();
+        }
+    }
+}
+
+impl Drop for AudioOut {
+    fn drop(&mut self) {
+        // 无论正常退出还是错误提前返回，都停止音频引擎，避免残留 WASAPI 客户端继续占用端点。
+        self.stop();
+    }
+}
+
+/// 对 PCM16 小端字节应用线性增益（0.0~1.0，负值按 0）。
+pub fn apply_gain_i16(pcm: &[u8], gain: f32) -> Vec<u8> {
+    let g = if gain.is_finite() {
+        gain.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let mut out = Vec::with_capacity(pcm.len());
+    for chunk in pcm.as_chunks::<2>().0 {
+        let s = i16::from_le_bytes(*chunk);
+        let v = (s as f32 * g)
+            .clamp(i16::MIN as f32, i16::MAX as f32)
+            .round() as i16;
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+/// step = 播放倍速：2.0 时每输出帧消耗 2 输入帧（时长减半、音调升高）；
+/// 0.5 时输出帧数翻倍。M1 允许音调随速度变化（保调留后续版本）。
+pub fn resample_frames(input: &[i16], channels: usize, step: f64) -> Vec<i16> {
+    let channels = channels.max(1);
+    let frames = input.len() / channels;
+    if frames == 0 || step.is_nan() || step <= 0.0 {
+        return Vec::new();
+    }
+    let out_frames = ((frames as f64 / step).ceil() as usize).max(1);
+    let mut out = Vec::with_capacity(out_frames * channels);
+    for i in 0..out_frames {
+        let src = i as f64 * step;
+        let i0 = (src.floor() as usize).min(frames - 1);
+        let i1 = (i0 + 1).min(frames - 1);
+        let t = (src - src.floor()) as f32;
+        for c in 0..channels {
+            let a = input[i0 * channels + c] as f32;
+            let b = input[i1 * channels + c] as f32;
+            out.push((a + (b - a) * t).round() as i16);
+        }
+    }
+    out
 }
 
 pub fn run_audio_loop(url: String, stop: Arc<AtomicBool>) {
     let result = (|| -> Result<(), MediaError> {
         let mut dec = PcmAudioDecoder::open(&url)?;
         let out = AudioOut::start()?;
-        // 错误路径也保证停止音频引擎（正常路径用尽作用域后同样停止）。
-        let _stop_guard = StopGuard(&out);
         println!(
             "audio: pcm {}Hz {}ch {}bit -> WASAPI shared",
             SAMPLE_RATE, CHANNELS, BITS
@@ -235,15 +317,6 @@ pub fn run_audio_loop(url: String, stop: Arc<AtomicBool>) {
     })();
     if let Err(e) = result {
         eprintln!("audio stopped: {e}");
-    }
-}
-
-/// RAII：离开作用域时调用 `AudioOut::stop`（含提前 `?` 返回的错误路径）。
-struct StopGuard<'a>(&'a AudioOut);
-
-impl Drop for StopGuard<'_> {
-    fn drop(&mut self) {
-        self.0.stop();
     }
 }
 
@@ -305,5 +378,101 @@ mod tests {
         // 超过阈值：返回错误，不再无限等待。
         let err = wait_while_stalled(&stop, &mut since, t0 + timeout, timeout).unwrap_err();
         assert!(err.to_string().contains("WASAPI"));
+    }
+
+    fn pcm_bytes(samples: &[i16]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(samples.len() * 2);
+        for s in samples {
+            out.extend_from_slice(&s.to_le_bytes());
+        }
+        out
+    }
+
+    fn bytes_to_samples(bytes: &[u8]) -> Vec<i16> {
+        bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| i16::from_le_bytes(*c))
+            .collect()
+    }
+
+    #[test]
+    fn apply_gain_half_and_mute() {
+        let pcm = pcm_bytes(&[1000, -1000, 0, i16::MAX, i16::MIN]);
+        let half = bytes_to_samples(&apply_gain_i16(&pcm, 0.5));
+        assert_eq!(half, vec![500, -500, 0, 16384, -16384]);
+        let muted = bytes_to_samples(&apply_gain_i16(&pcm, 0.0));
+        assert_eq!(muted, vec![0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn apply_gain_clamps_out_of_range() {
+        let pcm = pcm_bytes(&[1000, -1000]);
+        // 负增益按 0 处理（静音）。
+        assert_eq!(bytes_to_samples(&apply_gain_i16(&pcm, -1.0)), vec![0, 0]);
+        // 超过 1.0 按 1.0 处理，且极值不溢出。
+        assert_eq!(
+            bytes_to_samples(&apply_gain_i16(&pcm, 5.0)),
+            vec![1000, -1000]
+        );
+        let extreme = pcm_bytes(&[i16::MIN, i16::MAX]);
+        assert_eq!(
+            bytes_to_samples(&apply_gain_i16(&extreme, 1.0)),
+            vec![i16::MIN, i16::MAX]
+        );
+    }
+
+    #[test]
+    fn resample_1x_keeps_length_and_values() {
+        let input = [100i16, -100, 200, -200, 300, -300, 400, -400];
+        let out = resample_frames(&input, 2, 1.0);
+        assert_eq!(out, input);
+    }
+
+    #[test]
+    fn resample_2x_halves_frames() {
+        let input: Vec<i16> = (0..16).collect(); // 8 帧立体声
+        let out = resample_frames(&input, 2, 2.0);
+        assert_eq!(out.len(), 8); // 4 帧
+                                  // 2x 采样命中偶数输入帧：0,2,4,6。
+        assert_eq!(out, vec![0, 1, 4, 5, 8, 9, 12, 13]);
+    }
+
+    #[test]
+    fn resample_half_speed_doubles_frames() {
+        let input: Vec<i16> = (0..8).collect(); // 4 帧立体声
+        let out = resample_frames(&input, 2, 0.5);
+        assert_eq!(out.len(), 16); // 8 帧
+                                   // 输入帧 0=(0,1)、1=(2,3)、2=(4,5)、3=(6,7)；0.5 倍速逐半帧线性插值。
+        assert_eq!(&out[..4], &[0, 1, 1, 2]);
+        assert_eq!(&out[4..8], &[2, 3, 3, 4]);
+        assert_eq!(&out[8..12], &[4, 5, 5, 6]);
+        assert_eq!(&out[12..16], &[6, 7, 6, 7]); // 末帧 clamp 到自身
+    }
+
+    #[test]
+    fn resample_keeps_stereo_channels_separate() {
+        // 左声道恒为 1000，右声道恒为 -1000；任意倍速下都不应串声道。
+        let mut input = Vec::new();
+        for _ in 0..10 {
+            input.push(1000i16);
+            input.push(-1000i16);
+        }
+        for step in [0.5, 1.0, 2.0, 3.0] {
+            let out = resample_frames(&input, 2, step);
+            assert!(!out.is_empty());
+            for frame in out.as_chunks::<2>().0 {
+                assert_eq!(frame[0], 1000, "left channel corrupted at step={step}");
+                assert_eq!(frame[1], -1000, "right channel corrupted at step={step}");
+            }
+        }
+    }
+
+    #[test]
+    fn resample_empty_or_invalid_step_returns_empty() {
+        assert!(resample_frames(&[], 2, 1.0).is_empty());
+        assert!(resample_frames(&[1, 2, 3], 2, 0.0).is_empty());
+        assert!(resample_frames(&[1, 2, 3], 2, -1.0).is_empty());
     }
 }

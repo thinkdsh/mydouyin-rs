@@ -11,4 +11,7 @@ pub mod mf;
 
 pub mod perf;
 
+#[cfg(windows)]
+pub mod player;
+
 pub mod proxy;

@@ -8,7 +8,7 @@ use std::fmt;
 use std::path::Path;
 use std::sync::OnceLock;
 
-use windows::core::{Interface, HSTRING};
+use windows::core::{Interface, GUID, HSTRING};
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D10::ID3D10Multithread;
@@ -26,10 +26,12 @@ use windows::Win32::Media::MediaFoundation::{
     IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaType, IMFSourceReader, MFCreateAttributes,
     MFCreateDXGIDeviceManager, MFCreateMediaType, MFCreateSourceReaderFromURL, MFMediaType_Video,
     MFStartup, MFVideoFormat_NV12, MFVideoFormat_RGB32, MFSTARTUP_FULL, MF_MT_FRAME_SIZE,
-    MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
+    MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_PD_DURATION, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
     MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_D3D_MANAGER,
-    MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+    MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READER_MEDIASOURCE,
 };
+use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PROPVARIANT_0_0};
+use windows::Win32::System::Variant::{VT_I8, VT_UI8};
 
 const MF_VERSION: u32 = 0x0002_0070;
 
@@ -75,6 +77,34 @@ pub struct VideoInfo {
     pub output_subtype: String,
     pub adapter_name: String,
     pub hardware: bool,
+}
+
+/// 构造 seek 用的 `PROPVARIANT`：`VT_I8`，单位 100ns（Media Foundation 时间单位）。
+pub(crate) fn seek_prop(ms: i64) -> PROPVARIANT {
+    let mut pv = PROPVARIANT::default();
+    unsafe {
+        // windows 0.101 中 PROPVARIANT_0 是 `ManuallyDrop<PROPVARIANT_0_0>`，
+        // 需显式解引用后再写字段（避免对 union 内 ManuallyDrop 自动 DerefMut）。
+        let raw: &mut PROPVARIANT_0_0 = &mut pv.Anonymous.Anonymous;
+        raw.vt = VT_I8;
+        raw.Anonymous.hVal = ms.saturating_mul(10_000);
+    }
+    pv
+}
+
+/// 读取 `VT_I8`/`VT_UI8` 类型的 `PROPVARIANT` 数值（其余类型返回 0）。
+pub(crate) fn prop_to_i64(pv: &PROPVARIANT) -> i64 {
+    unsafe {
+        let raw: &PROPVARIANT_0_0 = &pv.Anonymous.Anonymous;
+        let vt = raw.vt;
+        if vt == VT_I8 {
+            raw.Anonymous.hVal
+        } else if vt == VT_UI8 {
+            raw.Anonymous.uhVal as i64
+        } else {
+            0
+        }
+    }
 }
 
 pub struct VideoFrame {
@@ -211,6 +241,28 @@ impl MfDecoder {
 
     pub fn info(&self) -> &VideoInfo {
         &self.info
+    }
+
+    /// 媒体时长（毫秒）；源不支持时长时返回 0。
+    pub fn duration_ms(&self) -> i64 {
+        unsafe {
+            self.reader
+                .GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION)
+                .map(|pv| prop_to_i64(&pv) / 10_000)
+                .unwrap_or(0)
+        }
+    }
+
+    /// 跳转到指定媒体时间（毫秒，负值按 0）并清空已缓冲样本。
+    pub fn seek_ms(&self, ms: i64) -> Result<()> {
+        let target = seek_prop(ms.max(0));
+        unsafe {
+            self.reader.SetCurrentPosition(&GUID::zeroed(), &target)?;
+            let _ = self
+                .reader
+                .Flush(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32);
+        }
+        Ok(())
     }
 
     /// 读取下一帧；`Ok(None)` 表示流结束。
@@ -579,6 +631,16 @@ mod tests {
                 .expect("convert RGBA")
         };
         assert_eq!(out, vec![1, 2, 3, 255, 5, 6, 7, 255]);
+    }
+
+    #[test]
+    fn seek_prop_roundtrip_and_units() {
+        let pv = seek_prop(1234);
+        assert_eq!(prop_to_i64(&pv), 12_340_000); // 100ns 单位
+        assert_eq!(prop_to_i64(&seek_prop(0)), 0);
+        // 非 I8/UI8 类型返回 0。
+        let other = PROPVARIANT::default();
+        assert_eq!(prop_to_i64(&other), 0);
     }
 
     #[test]

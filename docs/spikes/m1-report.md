@@ -4,14 +4,14 @@
 - 环境：Windows x64（MSVC），`rustc 1.101.0` / `cargo 1.101.0`，i5-1240P / 16 逻辑核 / Iris Xe，真实网络 `HttpProfile::RustlsH2`
 - 范围：M1「观看 MVP」——主界面框架、推荐流播放、清晰度选择、倍速/快捷键/全屏/小窗/清屏/缩放、跳过直播、商单过滤开关、观看历史与续播、本地回环代理与容灾、预取；性能与 30 分钟 soak 验收。
 - 证据来源：Task 1/1b/2/3/4/5 报告（`.superpowers/sdd/2027-01-01-m1-watch-mvp/`，被 git 忽略）+ 本任务现场执行的命令与输出（§7）+ `docs/spikes/m1-perf.md` + `PERFORMANCE.md`。
-- 如实声明：本报告中所有数值均来自本机真实执行；**30 分钟完整 soak 已由 controller 执行并 PASS**（§7.1b），**人工交互验收项未执行**（§8 明确标注 `待人工确认`），均未写成通过。
+- 如实声明：本报告中所有数值均来自本机真实执行；**30 分钟完整 soak 已由 controller 执行并 PASS**（§7.1b）；**用户已于 2027-01-01 实测运行 release 版 `mydouyin-rs.exe`，反馈“没有发现什么问题”**（§8.1 人工交互以该实测结论记录）；其余自动化无法覆盖的补测项仍标注 `待人工确认`，未写成通过。
 
 ## 1. 结论摘要
 
-- 功能实现：Task 1b–5 全部完成并通过 review（Task 4/5 各 1 轮修复）；M1 计划内功能（推荐流连续播放、清晰度、倍速/快捷键/全屏/小窗/清屏/缩放、跳过直播、商单过滤、历史续播、代理容灾、预取、界面壳）均已落地，自动化测试 106 项全过（§7.3）。
+- 功能实现：Task 1b–5 全部完成并通过 review（Task 4/5 各 1 轮修复）；M1 计划内功能（推荐流连续播放、清晰度、倍速/快捷键/全屏/小窗/清屏/缩放、跳过直播、商单过滤、历史续播、代理容灾、预取、界面壳）均已落地，自动化测试 109 项全过（§7.3）。
 - 性能：1080p 解码/转换基准 3 轮 `avg_frame_ms` 10.73–11.62 ms（≤15ms）、`cpu_total_pct` 3.61–4.30%（≤6%，16 逻辑核）、峰值工作集 184.1–188.1 MB（≤400MB），均达标（§7.2）；渲染路径按 Task 1 决策走 **A（`keep-optimized-rgba`）**。
 - soak：1 分钟 release 冒烟 `result=PASS`；**完整 30 分钟 soak 已执行 PASS**：`elapsed_s=1800.0 frames=53133 switches=163 errors=0 cpu_total_pct_avg=1.72 working_set_mb_peak=312.5 working_set_mb_end=138.3 result=PASS`，漂移 -21.9MB（§7.1/§7.1b）；预热切换 n=156 mean 7.41ms/P95 11ms/max 19ms；冷切换 n=2 first_frame_ms=678/1644ms（1/2 略超 1.5s 目标，如实记录）。
-- 待人工确认：冷启动秒表、空闲内存、真实听测/点击交互、全屏/小窗、历史跨重启续播、强制 1080P 30 分钟长跑等列于 §8；本报告不声称这些项已通过。
+- 人工验收：用户实测运行 `mydouyin-rs.exe` 未发现问题；仍待补测：冷启动秒表、空闲内存、强制 1080P 30 分钟长跑、参考机 CPU 等列于 §8，未写成通过。
 - M1 收口清理：代理 502 错误体去掉上游 query、路由表 256 上限淘汰最旧；`update.rs` 公钥空白归一化 + `verify_strict` 验签，均含新增单测（§2.7）。
 
 ## 2. 各任务证据摘要
@@ -279,7 +279,7 @@ bench: frames=300 dxgi=300 wall_ms=3487.3 avg_frame_ms=11.62 fps=86.0 cpu_one_co
 | --- | --- |
 | `cargo fmt --all -- --check` | exit=0（无输出） |
 | `cargo clippy --workspace --all-targets -- -D warnings` | exit=0（仅 cargo 清单级既有 `unused dependency mydouyin-web` 提示，不触发 `-D warnings` 失败） |
-| `cargo test --workspace` | exit=0；api 24 / core 30 / media 30 / ui 17 / web 5 / app 0 = **106 passed, 0 failed**；doc-tests 0 |
+| `cargo test --workspace` | exit=0；终审修复后 api 24 / core 32 / media 31 / ui 17 / web 5 / app 0 = **109 passed, 0 failed**；doc-tests 0 |
 | `cargo check --workspace --all-targets` | exit=0（同上仅 `mydouyin-app` 清单 `unused dependency mydouyin-web` 提示） |
 
 新增/变更测试实跑输出：
@@ -292,7 +292,7 @@ test proxy::tests::routes_are_capped_and_evict_oldest ... ok
 
 ## 8. 待人工确认清单（未验证项，未写成通过）
 
-以下各项尚未执行/未由人工确认，请在本机桌面核对；命令均在 `Z:/Project/Rust/mydouyin-rs`、`export PATH="$HOME/.cargo/bin:$PATH"` 下运行。
+> 2027-01-01 更新：用户已实测运行 release 版 `mydouyin-rs.exe` 并反馈“没有发现什么问题”，§8.1 应用交互项按用户实测记录；下列复选框未逐项打勾，仍可作为回归核对清单。命令均在 `Z:/Project/Rust/mydouyin-rs`、`export PATH="$HOME/.cargo/bin:$PATH"` 下运行。
 
 ### 8.1 应用与交互（Task 5 交接）
 

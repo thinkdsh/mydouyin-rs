@@ -77,7 +77,7 @@ pub fn login_interactive(user_data_dir: &Path, timeout: Duration) -> Result<Logi
     let mut last_kick: Option<Instant> = None;
 
     let result = loop {
-        if controller::pump_messages() || controller::window_closed() {
+        if controller::pump_messages() || controller::window_closed_handle(hwnd) {
             break Err(WebError::Closed);
         }
         if Instant::now() >= deadline {
@@ -92,7 +92,7 @@ pub fn login_interactive(user_data_dir: &Path, timeout: Duration) -> Result<Logi
                 // 页面尚未加载完成等瞬时错误：忽略并在下个周期重试；
                 // 窗口关闭导致的回调取消会在循环顶部被识别为 Closed。
                 Err(_) => {
-                    if controller::window_closed() {
+                    if controller::window_closed_handle(hwnd) {
                         break Err(WebError::Closed);
                     }
                 }

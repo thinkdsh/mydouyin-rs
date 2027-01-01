@@ -7,9 +7,10 @@
 //! - `WebHost::create` 要求调用线程尚未以不兼容模式初始化 COM；内部执行
 //!   `CoInitializeEx(None, COINIT_APARTMENTTHREADED)`。
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Mutex, OnceLock};
 
@@ -90,16 +91,17 @@ impl From<std::io::Error> for WebError {
 /// Cookie 读取/写入使用的抖音源。
 const DOUYIN_ORIGIN: &str = "https://www.douyin.com";
 
-/// 每个 `user_data_dir` 共享一个 WebView2 环境，使隐藏签名页与可见验证窗可以在
-/// 同一 STA 线程上分别持有控制器并复用同一浏览器进程/配置目录。
-struct SharedEnvironment(ICoreWebView2Environment);
-
-// SAFETY: WebView2 环境对象可在多个控制器/窗口间共享；缓存访问由 `Mutex` 串行化，
-// 仅在持锁时克隆（AddRef）后交回调用线程使用。
-unsafe impl Send for SharedEnvironment {}
-unsafe impl Sync for SharedEnvironment {}
-
-static ENV_CACHE: OnceLock<Mutex<HashMap<PathBuf, SharedEnvironment>>> = OnceLock::new();
+thread_local! {
+    /// 当前线程内按 `user_data_dir` 缓存的 WebView2 环境。
+    ///
+    /// STA 线程亲和不变式：`ICoreWebView2Environment` 及其创建的控制器/WebView 只能在
+    /// 创建它们并初始化 STA 的线程上使用，因此缓存必须是 thread-local，绝不放 static
+    /// 跨线程共享。这样 `WritePageHost` 的专用 STA 线程可在其隐藏签名页宿主与可见验证窗
+    /// 之间复用同一环境（同一浏览器进程/配置目录），而登录/签名页探针线程各自创建并使用
+    /// 自己的环境。线程退出时由 thread-local 析构函数在所属线程上释放引用。
+    static ENV_CACHE: RefCell<HashMap<PathBuf, ICoreWebView2Environment>> =
+        RefCell::new(HashMap::new());
+}
 
 fn env_cache_key(user_data_dir: &Path) -> PathBuf {
     if std::fs::create_dir_all(user_data_dir).is_ok() {
@@ -133,16 +135,18 @@ fn create_environment(user_data_dir: &Path) -> Result<ICoreWebView2Environment, 
 
 fn environment_for(user_data_dir: &Path) -> Result<ICoreWebView2Environment, WebError> {
     let key = env_cache_key(user_data_dir);
-    let cache = ENV_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(env) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
-        return Ok(env.0.clone());
+    if let Some(env) = ENV_CACHE.with(|cache| cache.borrow().get(&key).cloned()) {
+        return Ok(env);
     }
+    // 仅在调用线程（已初始化 STA）上创建，并只缓存到同一线程的 thread-local 中。
     let environment = create_environment(user_data_dir)?;
-    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    let entry = guard
-        .entry(key)
-        .or_insert_with(|| SharedEnvironment(environment.clone()));
-    Ok(entry.0.clone())
+    ENV_CACHE.with(|cache| {
+        cache
+            .borrow_mut()
+            .entry(key)
+            .or_insert_with(|| environment.clone());
+    });
+    Ok(environment)
 }
 
 fn collect_cookies(
@@ -307,12 +311,29 @@ impl WebHost {
 
     /// 替换写入 `https://www.douyin.com` 下的 Cookie。
     ///
-    /// 对每个待写名称先删除已有同名 Cookie（避免 HttpOnly 标记差异导致旧值残留并产生
-    /// 同名重复），再以 `.douyin.com` / `/`、HttpOnly+Secure 创建并 `AddOrUpdateCookie`。
+    /// 先完成全部新 Cookie 的创建与属性设置（HttpOnly+Secure），任一失败即返回错误且
+    /// 不改动现有 Cookie；全部预创建成功后再删除同名旧 Cookie（避免 HttpOnly 标记差异
+    /// 导致旧值残留并产生同名重复），最后 `AddOrUpdateCookie` 写回全部新 Cookie。
     pub fn write_cookies(&self, cookies: &[(String, String)]) -> Result<(), WebError> {
         let manager = self.cookie_manager()?;
         let wanted: HashSet<&str> = cookies.iter().map(|(name, _)| name.as_str()).collect();
 
+        // 1. 预创建所有新 Cookie：失败时旧 Cookie 尚未被删除，不丢失会话。
+        let domain = HSTRING::from(".douyin.com");
+        let path = HSTRING::from("/");
+        let mut prepared = Vec::with_capacity(cookies.len());
+        for (name, value) in cookies {
+            let name = HSTRING::from(name.as_str());
+            let value = HSTRING::from(value.as_str());
+            let cookie = unsafe { manager.CreateCookie(&name, &value, &domain, &path)? };
+            unsafe {
+                cookie.SetIsHttpOnly(true)?;
+                cookie.SetIsSecure(true)?;
+            }
+            prepared.push(cookie);
+        }
+
+        // 2. 删除同名旧 douyin Cookie（先删后写，避免旧属性残留）。
         for cookie in collect_cookies(&manager, DOUYIN_ORIGIN)? {
             let mut name = windows::core::PWSTR::null();
             unsafe {
@@ -326,16 +347,10 @@ impl WebHost {
             }
         }
 
-        let domain = HSTRING::from(".douyin.com");
-        let path = HSTRING::from("/");
-        for (name, value) in cookies {
-            let name = HSTRING::from(name.as_str());
-            let value = HSTRING::from(value.as_str());
-            let cookie = unsafe { manager.CreateCookie(&name, &value, &domain, &path)? };
+        // 3. 写回已预创建的新 Cookie。
+        for cookie in &prepared {
             unsafe {
-                cookie.SetIsHttpOnly(true)?;
-                cookie.SetIsSecure(true)?;
-                manager.AddOrUpdateCookie(&cookie)?;
+                manager.AddOrUpdateCookie(cookie)?;
             }
         }
         Ok(())
@@ -363,9 +378,42 @@ impl Drop for WebHost {
 const HOST_CLASS: PCWSTR = w!("MydouyinWebHost");
 
 static CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
-static WINDOW_CLOSED: AtomicBool = AtomicBool::new(false);
-/// 最近被销毁窗口的 HWND（0 表示无）；用于区分同线程上多个窗口（隐藏签名页 + 验证窗）。
-static WINDOW_CLOSED_HWND: AtomicIsize = AtomicIsize::new(0);
+
+/// 每窗口关闭状态表（键为 HWND 原始句柄值）。
+///
+/// 不使用单个全局标志：同一进程内可能有登录窗、隐藏签名页窗、验证窗同时/先后存在
+/// （不同线程或同一 STA 线程），一个窗口销毁不得把其它窗口误判为已关闭，创建新窗口
+/// 也不得清除已有窗口的真实关闭状态。
+#[derive(Default)]
+struct ClosedWindows(HashMap<isize, bool>);
+
+impl ClosedWindows {
+    /// 登记新窗口为未关闭（同句柄复用时重置旧状态）。
+    fn register(&mut self, hwnd_raw: isize) {
+        self.0.insert(hwnd_raw, false);
+    }
+
+    /// 仅标记指定窗口为已关闭。
+    fn mark_closed(&mut self, hwnd_raw: isize) {
+        self.0.insert(hwnd_raw, true);
+    }
+
+    /// 查询指定窗口是否已关闭；未知句柄视为未关闭。
+    fn is_closed(&self, hwnd_raw: isize) -> bool {
+        self.0.get(&hwnd_raw).copied().unwrap_or(false)
+    }
+
+    /// 移除已销毁窗口的表项，避免长期运行进程表无限增长。
+    fn forget(&mut self, hwnd_raw: isize) {
+        self.0.remove(&hwnd_raw);
+    }
+}
+
+static CLOSED_WINDOWS: OnceLock<Mutex<ClosedWindows>> = OnceLock::new();
+
+fn closed_windows() -> &'static Mutex<ClosedWindows> {
+    CLOSED_WINDOWS.get_or_init(|| Mutex::new(ClosedWindows::default()))
+}
 
 /// 设置进程 DPI 感知（已设置过时忽略失败）。
 pub(crate) fn set_dpi_awareness() {
@@ -385,8 +433,6 @@ pub(crate) fn create_window(title: &str, width: i32, height: i32) -> Result<HWND
             };
             RegisterClassW(&window_class);
         }
-        WINDOW_CLOSED.store(false, Ordering::SeqCst);
-        WINDOW_CLOSED_HWND.store(0, Ordering::SeqCst);
         let title = HSTRING::from(title);
         let hwnd = CreateWindowExW(
             Default::default(),
@@ -402,6 +448,11 @@ pub(crate) fn create_window(title: &str, width: i32, height: i32) -> Result<HWND
             GetModuleHandleW(None).ok().map(|h| HINSTANCE(h.0)),
             None,
         )?;
+        // 只登记本窗口为未关闭，不影响其它窗口的关闭状态。
+        closed_windows()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .register(hwnd.0 as isize);
         Ok(hwnd)
     }
 }
@@ -420,6 +471,10 @@ pub(crate) fn destroy_window(hwnd: HWND) {
         let _ = DestroyWindow(hwnd);
     }
     while pump_messages() {}
+    closed_windows()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .forget(hwnd.0 as isize);
 }
 
 /// 泵出当前线程所有待处理窗口消息；返回 `true` 表示遇到 `WM_QUIT`（窗口关闭）。
@@ -437,14 +492,12 @@ pub(crate) fn pump_messages() -> bool {
     false
 }
 
-/// 窗口是否已被关闭/销毁（单窗口调用方使用）。
-pub(crate) fn window_closed() -> bool {
-    WINDOW_CLOSED.load(Ordering::SeqCst)
-}
-
-/// 指定窗口是否已被关闭/销毁（同线程多窗口时不与其它窗口混淆）。
+/// 指定窗口是否已被关闭/销毁（按各自 HWND 查询，同线程/跨线程多窗口互不干扰）。
 pub(crate) fn window_closed_handle(hwnd: HWND) -> bool {
-    WINDOW_CLOSED_HWND.load(Ordering::SeqCst) == hwnd.0 as isize
+    closed_windows()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_closed(hwnd.0 as isize)
 }
 
 extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -455,12 +508,44 @@ extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 LRESULT(0)
             }
             WM_DESTROY => {
-                WINDOW_CLOSED.store(true, Ordering::SeqCst);
-                WINDOW_CLOSED_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
+                // 只标记被销毁的这个窗口；其它窗口的关闭状态保持不变。
+                closed_windows()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .mark_closed(hwnd.0 as isize);
                 PostQuitMessage(0);
                 LRESULT(0)
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closed_windows_tracks_each_handle_independently() {
+        let mut map = ClosedWindows::default();
+        map.register(0x100);
+        map.register(0x200);
+        assert!(!map.is_closed(0x100));
+        assert!(!map.is_closed(0x200));
+
+        // 一个窗口销毁只标记自身，不影响另一个窗口。
+        map.mark_closed(0x100);
+        assert!(map.is_closed(0x100));
+        assert!(!map.is_closed(0x200));
+
+        // 同句柄创建新窗口会重置关闭状态；未知句柄视为未关闭。
+        map.register(0x100);
+        assert!(!map.is_closed(0x100));
+        assert!(!map.is_closed(0x300));
+
+        // 销毁清理后不再保留该窗口的关闭标记。
+        map.mark_closed(0x200);
+        map.forget(0x200);
+        assert!(!map.is_closed(0x200));
     }
 }

@@ -100,7 +100,7 @@ pub fn probe_sign_page(
     let mut last = SignPageStatus::default();
 
     let result = loop {
-        if controller::pump_messages() || controller::window_closed() {
+        if controller::pump_messages() || controller::window_closed_handle(hwnd) {
             break Err(WebError::Closed);
         }
         if Instant::now() >= deadline {
@@ -151,7 +151,7 @@ pub fn probe_sign_page(
                         }
                     }
                     Err(_) => {
-                        if controller::window_closed() {
+                        if controller::window_closed_handle(hwnd) {
                             break Err(WebError::Closed);
                         }
                     }

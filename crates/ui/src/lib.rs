@@ -11,43 +11,37 @@ pub mod shortcuts;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// 系统 CJK 字体候选（按优先级）：Windows 自带的微软雅黑/黑体/等线/宋体/微软正黑。
-const CJK_FONT_CANDIDATES: [&str; 6] = [
-    "msyh.ttc",
-    "msyh.ttf",
-    "simhei.ttf",
-    "Deng.ttf",
-    "simsun.ttc",
-    "msjh.ttc",
-];
+/// 内嵌中文字体：Noto Sans SC Regular（SIL OFL 1.1，见 `assets/fonts/OFL.txt`）。
+/// 子集覆盖 ASCII + Latin-1 + 常用中英文标点 + GB2312 6763 汉字 + 全角符号，
+/// 满足 PRD §7.2「内置中文字体、不依赖系统字体」。
+const EMBEDDED_CJK_FONT_NAME: &str = "NotoSansSC-Regular";
+const EMBEDDED_CJK_FONT: &[u8] = include_bytes!("../assets/fonts/NotoSansSC-Regular.ttf");
 
-/// 加载系统 CJK 字体到 egui 字体回退链（egui 默认字体不含中文，不加载会显示方块）。
-/// 失败时保持 egui 默认字体，不阻塞启动。
-fn install_cjk_font(ctx: &eframe::egui::Context) {
+/// 构建 egui 字体定义：内嵌中文字体作为 Proportional 首选（同时追加到 Monospace 回退链），
+/// egui 自带字体保留为后续回退；不读取任何系统字体，结果确定。
+fn font_definitions() -> eframe::egui::FontDefinitions {
     let mut fonts = eframe::egui::FontDefinitions::default();
-    let windir = std::env::var_os("WINDIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-    let fonts_dir = windir.join("Fonts");
-    for candidate in CJK_FONT_CANDIDATES {
-        let path = fonts_dir.join(candidate);
-        let Ok(bytes) = std::fs::read(&path) else {
-            continue;
-        };
-        let name = format!("system:{candidate}");
-        fonts.font_data.insert(
-            name.clone(),
-            Arc::new(eframe::egui::FontData::from_owned(bytes)),
-        );
-        for family in [
-            eframe::egui::FontFamily::Proportional,
-            eframe::egui::FontFamily::Monospace,
-        ] {
-            fonts.families.entry(family).or_default().push(name.clone());
-        }
-        break;
-    }
-    ctx.set_fonts(fonts);
+    fonts.font_data.insert(
+        EMBEDDED_CJK_FONT_NAME.to_owned(),
+        Arc::new(eframe::egui::FontData::from_static(EMBEDDED_CJK_FONT)),
+    );
+    fonts
+        .families
+        .entry(eframe::egui::FontFamily::Proportional)
+        .or_default()
+        .insert(0, EMBEDDED_CJK_FONT_NAME.to_owned());
+    // Monospace 保留 egui 默认等宽字体处理 ASCII，中文等缺失字形回退到内嵌字体。
+    fonts
+        .families
+        .entry(eframe::egui::FontFamily::Monospace)
+        .or_default()
+        .push(EMBEDDED_CJK_FONT_NAME.to_owned());
+    fonts
+}
+
+/// 注册内嵌中文字体（egui 默认字体不含中文，内嵌字体保证中文正常显示且不依赖系统字体）。
+fn install_cjk_font(ctx: &eframe::egui::Context) {
+    ctx.set_fonts(font_definitions());
 }
 
 /// 启动原生界面主窗口。`shot` 为 `Some` 时在首帧渲染后自动截图、保存 PNG 并关闭窗口。
@@ -70,4 +64,34 @@ pub fn run(
             Ok(Box::new(app::MydouyinApp::new(handle, shot)))
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_cjk_font_is_bundled_and_primary() {
+        // 真实 TTF 字节（非空占位）且带 TrueType 魔数。
+        assert!(EMBEDDED_CJK_FONT.len() > 1_000_000);
+        assert!(EMBEDDED_CJK_FONT.starts_with(&[0x00, 0x01, 0x00, 0x00]));
+
+        let fonts = font_definitions();
+        assert!(fonts.font_data.contains_key(EMBEDDED_CJK_FONT_NAME));
+        assert!(!fonts
+            .font_data
+            .keys()
+            .any(|name| name.starts_with("system:")));
+
+        let proportional = &fonts.families[&eframe::egui::FontFamily::Proportional];
+        assert_eq!(
+            proportional.first().map(String::as_str),
+            Some(EMBEDDED_CJK_FONT_NAME)
+        );
+        let monospace = &fonts.families[&eframe::egui::FontFamily::Monospace];
+        assert_eq!(
+            monospace.last().map(String::as_str),
+            Some(EMBEDDED_CJK_FONT_NAME)
+        );
+    }
 }

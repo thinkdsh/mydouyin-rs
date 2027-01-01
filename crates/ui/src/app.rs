@@ -421,11 +421,18 @@ impl MydouyinApp {
                         // 进度条（拖动期间暂停由 Progress 事件覆盖进度；释放或点击时提交 Seek）。
                         let dur = self.duration_ms.max(0);
                         let mut pos = self.progress_ms.clamp(0, dur.max(0)) as f64;
-                        let resp = ui.add_sized(
-                            [bar_w, 18.0],
-                            egui::Slider::new(&mut pos, 0.0..=(dur as f64).max(1.0))
-                                .show_value(false),
-                        );
+                        // egui Slider 宽度取自 spacing.slider_width（默认 100px），
+                        // `add_sized` 不会拉宽它；这里显式设为控制条宽度。
+                        let seek_w = (bar_w - 32.0).max(100.0);
+                        let resp = ui
+                            .scope(|ui| {
+                                ui.spacing_mut().slider_width = seek_w;
+                                ui.add(
+                                    egui::Slider::new(&mut pos, 0.0..=(dur as f64).max(1.0))
+                                        .show_value(false),
+                                )
+                            })
+                            .inner;
                         if resp.dragged() {
                             self.seeking = true;
                         }
@@ -516,10 +523,14 @@ impl MydouyinApp {
                                 cmds.push(UiCommand::SetMuted(self.muted));
                             }
                             let mut volume = self.volume;
-                            let vresp = ui.add_sized(
-                                [80.0, 18.0],
-                                egui::Slider::new(&mut volume, 0.0..=1.0).show_value(false),
-                            );
+                            let vresp = ui
+                                .scope(|ui| {
+                                    ui.spacing_mut().slider_width = 80.0;
+                                    ui.add(
+                                        egui::Slider::new(&mut volume, 0.0..=1.0).show_value(false),
+                                    )
+                                })
+                                .inner;
                             if vresp.changed() {
                                 self.volume = volume;
                                 cmds.push(UiCommand::SetVolume(volume));

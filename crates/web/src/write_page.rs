@@ -28,12 +28,11 @@ const MAX_VERIFY_TIMEOUT: Duration = Duration::from_secs(180);
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const TICK: Duration = Duration::from_millis(20);
 const CLOSE_WAIT: Duration = Duration::from_secs(5);
-/// 请求等待宽限：命令自身超时之外给 STA 线程回复留出的余量。
-const REQUEST_GRACE: Duration = Duration::from_secs(2);
-/// Cookie 读写命令等待上限（防止排在验证窗口后无限阻塞调用方）。
-const COOKIE_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
-/// prepare 命令等待上限：需创建/重建隐藏宿主并等待签名页就绪。
-const PREPARE_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+/// 宿主就绪预算中的 WebView2 创建/窗口初始化开销余量（覆盖 `ensure_ready` 轮询
+/// `READY_TIMEOUT` 之外的 `WebHost::create` 与导航准备耗时，防止调用方先于命令超时）。
+const WEBVIEW_INIT_MARGIN: Duration = Duration::from_secs(20);
+/// 可见验证窗口关闭后的清理预算（关闭 WebView2 控制器并销毁窗口）。
+const VERIFY_CLEANUP_MARGIN: Duration = Duration::from_secs(10);
 
 /// 签名页完整就绪条件（与参考实现 `waitForSigningJS` 一致）：页面完成、bdms/DTraitSDK
 /// 存在且 ucSecureConsumerSDK 就绪（存在时），并稳定 500ms。
@@ -201,6 +200,17 @@ impl WritePageHost {
         self.close_with_wait(None);
     }
 
+    /// 仅发送 Close 命令后立刻返回，不等待 STA 线程退出/join。
+    ///
+    /// 供后台关闭线程无法创建时的兜底路径使用（避免在 core 线程阻塞等待）。
+    pub fn request_close_no_wait(&self) {
+        let tx = self.cmd_tx.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(tx) = tx {
+            let (reply, _rx) = mpsc::channel();
+            let _ = tx.send(Cmd::Close { reply });
+        }
+    }
+
     fn close_with_wait(&self, wait: Option<Duration>) {
         let tx = self.cmd_tx.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(tx) = tx {
@@ -242,31 +252,38 @@ impl Drop for WritePageHost {
     }
 }
 
-/// eval 命令等待上限：JS 自身超时 + 宽限。
+/// 宿主就绪预算：`READY_TIMEOUT`（签名页轮询/等待） + `WEBVIEW_INIT_MARGIN`
+/// （WebView2 创建与窗口初始化开销）。所有可能触发宿主的命令等待上限都必须覆盖它，
+/// 否则调用方会在命令仍在执行时超时，导致写操作重试重复提交或 Cookie 同步误报超时。
+fn host_ready_budget() -> Duration {
+    READY_TIMEOUT.saturating_add(WEBVIEW_INIT_MARGIN)
+}
+
+/// eval 命令等待上限：JS 自身超时 + 宿主就绪/创建预算（`Eval` 先 `ensure_ready()` 再求值）。
 fn eval_wait(timeout: Duration) -> Duration {
-    timeout.saturating_add(REQUEST_GRACE)
+    timeout.saturating_add(host_ready_budget())
 }
 
-/// prepare 命令等待上限（需重建隐藏宿主并等待签名页）。
+/// prepare 命令等待上限（需重建隐藏宿主并等待签名页就绪）。
 fn prepare_wait() -> Duration {
-    PREPARE_REQUEST_TIMEOUT
+    host_ready_budget()
 }
 
-/// page_get 命令等待上限：读取超时 + 可能的重建宿主预算（`ensure_ready` 最长约 10s）。
+/// page_get 命令等待上限：读取超时 + 可能的重建宿主预算（`ensure_ready` + WebView2 创建）。
 fn page_get_wait(timeout: Duration) -> Duration {
-    timeout.saturating_add(PREPARE_REQUEST_TIMEOUT)
+    timeout.saturating_add(host_ready_budget())
 }
 
-/// open_verify 命令等待上限：窗口超时（上限 180s）+ 宽限。
+/// open_verify 命令等待上限：窗口超时（上限 180s）+ 关闭/销毁窗口的清理预算。
 fn open_verify_wait(timeout: Duration) -> Duration {
     timeout
         .min(MAX_VERIFY_TIMEOUT)
-        .saturating_add(REQUEST_GRACE)
+        .saturating_add(VERIFY_CLEANUP_MARGIN)
 }
 
-/// Cookie 读写命令等待上限。
+/// Cookie 读写命令等待上限：覆盖按需创建 WebView2 宿主（`ensure_webview`）的开销。
 fn cookie_wait() -> Duration {
-    COOKIE_REQUEST_TIMEOUT
+    host_ready_budget()
 }
 
 impl WebPage for WritePageHost {
@@ -605,19 +622,25 @@ impl HostState {
             return Err(WebPageError::Js(e.to_string()));
         }
 
-        loop {
+        // 只有用户关闭窗口才算验证完成（Ok）；到达截止时间视为超时（Timeout），调用方
+        // 不得将其当作验证通过继续自动重发。
+        let timed_out = loop {
             let _ = controller::pump_messages();
             if controller::window_closed_handle(hwnd) {
-                break;
+                break false;
             }
             if Instant::now() >= deadline {
-                break;
+                break true;
             }
             thread::sleep(TICK);
-        }
+        };
         host.close();
         controller::destroy_window(hwnd);
-        Ok(())
+        if timed_out {
+            Err(WebPageError::Timeout)
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -780,24 +803,40 @@ mod tests {
 
     #[test]
     fn command_wait_budgets_are_bounded() {
-        assert_eq!(eval_wait(Duration::from_secs(30)), Duration::from_secs(32));
-        assert_eq!(eval_wait(Duration::from_secs(60)), Duration::from_secs(62));
-        assert_eq!(cookie_wait(), Duration::from_secs(5));
-        assert!(cookie_wait() < Duration::from_secs(10));
-        assert_eq!(prepare_wait(), Duration::from_secs(15));
-        // page_get 的等待上限包含读取超时与重建宿主预算，仍然远小于验证窗口 180s。
+        // 宿主就绪预算必须覆盖 READY_TIMEOUT(10s) + WebView2 创建/窗口开销余量(20s)。
+        assert_eq!(host_ready_budget(), Duration::from_secs(30));
+        assert!(host_ready_budget() > READY_TIMEOUT);
+        // eval：命令内先 ensure_ready()（最长 host_ready_budget）再 eval(timeout)，
+        // 等待上限必须 >= timeout + host_ready_budget，否则调用方先超时、重试重复写。
+        assert_eq!(eval_wait(Duration::from_secs(30)), Duration::from_secs(60));
+        assert_eq!(eval_wait(Duration::from_secs(60)), Duration::from_secs(90));
+        assert_eq!(
+            eval_wait(Duration::from_secs(30)),
+            Duration::from_secs(30) + host_ready_budget()
+        );
+        // Cookie 读写命令需按需创建 WebView2，等待上限 >= 20s。
+        assert_eq!(cookie_wait(), Duration::from_secs(30));
+        assert!(cookie_wait() >= Duration::from_secs(20));
+        assert_eq!(prepare_wait(), Duration::from_secs(30));
+        // page_get 的等待上限包含读取超时与宿主就绪预算，仍然远小于验证窗口 180s。
         let pg = page_get_wait(Duration::from_secs(20));
-        assert!(pg >= Duration::from_secs(22));
+        assert_eq!(pg, Duration::from_secs(50));
+        assert!(pg >= Duration::from_secs(20) + host_ready_budget());
         assert!(pg < Duration::from_secs(60));
-        // open_verify 超出上限时按 180s 截断 + 宽限。
+        // open_verify 按 180s 截断 + 关闭清理预算（>=10s），覆盖超时后的窗口销毁。
         assert_eq!(
             open_verify_wait(Duration::from_secs(300)),
-            Duration::from_secs(182)
+            Duration::from_secs(190)
         );
         assert_eq!(
             open_verify_wait(Duration::from_secs(30)),
-            Duration::from_secs(32)
+            Duration::from_secs(40)
         );
+        assert_eq!(
+            open_verify_wait(Duration::from_secs(30)),
+            Duration::from_secs(30) + VERIFY_CLEANUP_MARGIN
+        );
+        assert!(VERIFY_CLEANUP_MARGIN >= Duration::from_secs(10));
     }
 
     #[test]

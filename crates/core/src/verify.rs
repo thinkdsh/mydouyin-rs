@@ -39,6 +39,8 @@ pub const READ_TIMEOUT: Duration = Duration::from_secs(20);
 pub const MSG_READ_CANCELLED: &str = "账号已切换，操作已取消";
 /// 验证窗口失败时的固定提示。
 pub const MSG_VERIFY_INCOMPLETE: &str = "验证未完成：请重试";
+/// 验证窗口在截止时间内未被用户关闭（超时，不算验证通过）。
+pub const MSG_VERIFY_TIMEOUT: &str = "验证未完成：超时";
 
 /// 验证类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -248,23 +250,35 @@ fn same_cookie_values(a: &[Cookie], b: &[Cookie]) -> bool {
     set(a) == set(b)
 }
 
-/// 页面 Cookie 同步回账号存储并返回是否发生变化：
+/// 后台线程从页面读取到的 Cookie 快照（只含 name/value，不携带存储状态）。
+///
+/// 后台线程**只允许**读取 `page.cookies()` 并把快照发回 core 线程；所有账号存储写入
+/// 都由 core 线程在 [`apply_cookie_snapshot`] 中校验后执行，避免界面切换/删除账号后
+/// 后台线程按过期状态覆盖当前镜像或复活已删除账号的 Cookie 文件。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CookieSnapshot {
+    pub session: String,
+    /// 产生快照时的账号代次（core 用于丢弃过期快照）。
+    pub generation: u64,
+    pub pairs: Vec<(String, String)>,
+}
+
+/// 把已读取的页面 Cookie 写入存储（不修改 `accounts` 元数据）并返回是否变化：
 ///
 /// - 页面快照缺少有效登录（无 `sessionid`）时**不覆盖**，返回 `Ok(false)`；
 /// - 与已有会话 Cookie 的 name/value 集合相同（忽略顺序）时不重写，返回 `Ok(false)`；
-/// - 否则仅覆盖该会话 Cookie 文件（若为当前会话同时刷新 `cookies.json` 镜像），
-///   不改动 `accounts.json` 元数据与当前会话；返回 `Ok(true)`。
-pub fn sync_web_cookies(
-    page: &dyn WebPage,
+/// - 否则仅覆盖该会话 Cookie 文件（若为当前会话同时刷新 `cookies.json` 镜像）；
+/// - 仅应在 core 线程调用（写入串行化）。
+pub fn apply_cookies_to_store(
     store: &AccountStore,
-    accounts: &mut Accounts,
+    accounts: &Accounts,
     session: &str,
+    pairs: &[(String, String)],
 ) -> Result<bool, String> {
     if !is_valid_session(session) {
         return Err("账号会话名无效".to_string());
     }
-    let pairs = page.cookies().map_err(|e| e.to_string())?;
-    let new = cookies_from_pairs(&pairs);
+    let new = cookies_from_pairs(pairs);
     // 页面未登录快照（例如验证页退出登录）不能覆盖有效登录。
     if !cookies::logged_in(&new) {
         return Ok(false);
@@ -278,6 +292,48 @@ pub fn sync_web_cookies(
     Ok(true)
 }
 
+/// 在 core 线程应用后台页面 Cookie 快照（runtime 唯一使用的安全路径）：
+///
+/// - 代次不匹配（账号已切换/变更）→ 丢弃并返回 `Ok(false)`，不写任何文件；
+/// - 会话已不在 `accounts.list`（账号已删除）→ 丢弃并返回 `Ok(false)`，不复活 Cookie 文件；
+/// - 其余交给 [`apply_cookies_to_store`]（仅当前会话刷新镜像，未登录快照不覆盖）。
+pub fn apply_cookie_snapshot(
+    snapshot: &CookieSnapshot,
+    store: &AccountStore,
+    accounts: &Accounts,
+    current_generation: u64,
+) -> Result<bool, String> {
+    if snapshot.generation != current_generation {
+        return Ok(false);
+    }
+    if accounts.index_of(&snapshot.session).is_none() {
+        return Ok(false);
+    }
+    apply_cookies_to_store(store, accounts, &snapshot.session, &snapshot.pairs)
+}
+
+/// 页面 Cookie 同步回账号存储并返回是否发生变化：
+///
+/// - 页面快照缺少有效登录（无 `sessionid`）时**不覆盖**，返回 `Ok(false)`；
+/// - 与已有会话 Cookie 的 name/value 集合相同（忽略顺序）时不重写，返回 `Ok(false)`；
+/// - 否则仅覆盖该会话 Cookie 文件（若为当前会话同时刷新 `cookies.json` 镜像），
+///   不改动 `accounts.json` 元数据与当前会话；返回 `Ok(true)`。
+///
+/// 注意：仅供测试/诊断探针等显式单线程调用；runtime 后台线程必须只发送
+/// [`CookieSnapshot`]，由 core 线程调用 [`apply_cookie_snapshot`]（防止 TOCTOU）。
+pub fn sync_web_cookies(
+    page: &dyn WebPage,
+    store: &AccountStore,
+    accounts: &mut Accounts,
+    session: &str,
+) -> Result<bool, String> {
+    if !is_valid_session(session) {
+        return Err("账号会话名无效".to_string());
+    }
+    let pairs = page.cookies().map_err(|e| e.to_string())?;
+    apply_cookies_to_store(store, accounts, session, &pairs)
+}
+
 /// 写失败的中文摘要（不包含 Cookie/签名等敏感值）。
 pub fn write_failure_message(failure: &WriteFailure) -> String {
     match failure {
@@ -287,6 +343,7 @@ pub fn write_failure_message(failure: &WriteFailure) -> String {
         WriteFailure::RetriesExhausted(_) => "操作失败，请稍后重试".to_string(),
         WriteFailure::VerifyPassport { .. } => "抖音要求先完成身份验证，请重试".to_string(),
         WriteFailure::VerifyCaptcha { .. } => "抖音要求完成安全验证，请重试".to_string(),
+        WriteFailure::Unconfirmed(msg) => msg.clone(),
         WriteFailure::Web(msg) => format!("抖音网页操作失败：{msg}"),
     }
 }
@@ -353,8 +410,9 @@ pub fn verify_terminal_transition(kind: VerifyKind, outcome: &VerifyOutcome) -> 
 
 /// 执行可见验证页面并在需要时续接重发；由 core 后台线程调用。
 ///
-/// - `open_verify_page` 阻塞直到用户关闭验证窗口或超时（180s），失败/超时返回
-///   `Message("验证未完成：请重试")` 且不重发；
+/// - `open_verify_page` 阻塞直到用户关闭验证窗口或超时（180s）；只有用户关闭窗口
+///   （`Ok(())`）才继续。超时（`Timeout`）返回 `Message("验证未完成：超时")`，其它
+///   失败返回 `Message("验证未完成：请重试")`，均不重发；
 /// - Passport 全部、Captcha 非评论：仅在重发阶段持有 `WriteGate(Interactive)`，调用
 ///   `eval_js(resend_js)` 一次并按 `classify_reply` 分类，不级联重试；
 /// - Captcha + 评论：不发出任何 JS，返回 `ManualRetry` 提示用户重新发送评论。
@@ -376,11 +434,14 @@ pub fn run_verification_cancellable(
     resend_timeout: Duration,
     cancel: Option<&AtomicBool>,
 ) -> VerifyOutcome {
-    if page
-        .open_verify_page(req.url.as_deref(), VERIFY_PAGE_TIMEOUT)
-        .is_err()
-    {
-        return VerifyOutcome::Message("验证未完成：请重试".to_string());
+    match page.open_verify_page(req.url.as_deref(), VERIFY_PAGE_TIMEOUT) {
+        // 只有用户关闭窗口才视为验证完成（继续后续重发/提示）。
+        Ok(()) => {}
+        // 截止时间到期未被关闭：不视为验证通过，绝不自动重发。
+        Err(WebPageError::Timeout) => {
+            return VerifyOutcome::Message(MSG_VERIFY_TIMEOUT.to_string());
+        }
+        Err(_) => return VerifyOutcome::Message(MSG_VERIFY_INCOMPLETE.to_string()),
     }
     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
         return VerifyOutcome::Message("验证已取消".to_string());
@@ -391,6 +452,12 @@ pub fn run_verification_cancellable(
     let _guard = gate.lock(WritePriority::Interactive);
     let raw = match page.eval_js(&req.pending.resend_js, resend_timeout) {
         Ok(raw) => raw,
+        // 重发求值超时同样结果未知：不重试，避免重复副作用。
+        Err(WebPageError::Timeout) => {
+            return VerifyOutcome::Resent(Err(WriteFailure::Unconfirmed(
+                crate::write::MSG_WRITE_UNCONFIRMED.to_string(),
+            )));
+        }
         Err(e) => return VerifyOutcome::Resent(Err(WriteFailure::Web(e.to_string()))),
     };
     let reply = match parse_write_reply(&raw) {
@@ -1079,6 +1146,89 @@ mod tests {
     }
 
     #[test]
+    fn apply_cookie_snapshot_ignores_stale_generation_and_removed_account() {
+        let dir = temp_dir("snapshot-safe");
+        let store = AccountStore::new(&dir);
+        let mut accs = Accounts::default();
+        store
+            .upsert(&mut accs, account("s1", "1"), &sample_cookies("one"))
+            .unwrap();
+        store
+            .upsert(&mut accs, account("s2", "2"), &sample_cookies("two"))
+            .unwrap();
+        store.switch(&mut accs, "s1").unwrap();
+
+        // 代次过期的快照：完全忽略（不写会话文件、不覆盖当前镜像）。
+        let stale = CookieSnapshot {
+            session: "s2".into(),
+            generation: 1,
+            pairs: vec![
+                ("sessionid".into(), "stale-secret".into()),
+                ("ttwid".into(), "x".into()),
+            ],
+        };
+        assert!(!apply_cookie_snapshot(&stale, &store, &accs, 2).unwrap());
+        assert_eq!(
+            store.cookie_header("s2").unwrap(),
+            "sessionid=two; ttwid=tt"
+        );
+        let mirror_raw = crate::secure::read_private(&store.current_cookies_path()).unwrap();
+        let mirror: Vec<Cookie> = serde_json::from_slice(&mirror_raw).unwrap();
+        assert_eq!(cookies::cookie_header(&mirror), "sessionid=one; ttwid=tt");
+
+        // 删除账号后：匹配代次的有效快照也不得复活其 Cookie 文件/目录。
+        let removed_path = store.account_cookies_path("s2").unwrap();
+        store.remove(&mut accs, "s2").unwrap();
+        assert!(!removed_path.exists());
+        let revive = CookieSnapshot {
+            session: "s2".into(),
+            generation: 2,
+            pairs: vec![
+                ("sessionid".into(), "resurrect".into()),
+                ("ttwid".into(), "x".into()),
+            ],
+        };
+        assert!(!apply_cookie_snapshot(&revive, &store, &accs, 2).unwrap());
+        assert!(
+            !removed_path.exists(),
+            "removed account cookies file must not be recreated"
+        );
+
+        // 匹配代次且账号存在：更新当前账号会话文件与镜像。
+        let fresh = CookieSnapshot {
+            session: "s1".into(),
+            generation: 2,
+            pairs: vec![
+                ("sessionid".into(), "renewed".into()),
+                ("ttwid".into(), "tt".into()),
+            ],
+        };
+        assert!(apply_cookie_snapshot(&fresh, &store, &accs, 2).unwrap());
+        assert_eq!(
+            store.cookie_header("s1").unwrap(),
+            "sessionid=renewed; ttwid=tt"
+        );
+        let mirror_raw = crate::secure::read_private(&store.current_cookies_path()).unwrap();
+        let mirror: Vec<Cookie> = serde_json::from_slice(&mirror_raw).unwrap();
+        assert_eq!(
+            cookies::cookie_header(&mirror),
+            "sessionid=renewed; ttwid=tt"
+        );
+        // 页面未登录快照仍不覆盖。
+        let logged_out = CookieSnapshot {
+            session: "s1".into(),
+            generation: 2,
+            pairs: vec![("ttwid".into(), "tt".into())],
+        };
+        assert!(!apply_cookie_snapshot(&logged_out, &store, &accs, 2).unwrap());
+        assert_eq!(
+            store.cookie_header("s1").unwrap(),
+            "sessionid=renewed; ttwid=tt"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn passport_verification_resends_once_and_succeeds() {
         let page = MockPage::new().with_eval(Ok(ok_reply_raw()));
         let gate = WriteGate::new();
@@ -1168,7 +1318,7 @@ mod tests {
 
     #[test]
     fn passport_resend_web_error_maps_to_web_failure() {
-        let page = MockPage::new().with_eval(Err(WebPageError::Timeout));
+        let page = MockPage::new().with_eval(Err(WebPageError::Unavailable("boom".into())));
         let gate = WriteGate::new();
         let req = request(VerifyKind::Passport, like_pending());
         let outcome = run_verification(&page, &gate, &req, RESEND_TIMEOUT);
@@ -1176,6 +1326,51 @@ mod tests {
             outcome,
             VerifyOutcome::Resent(Err(WriteFailure::Web(_)))
         ));
+    }
+
+    #[test]
+    fn passport_resend_eval_timeout_is_unconfirmed_without_retry() {
+        let page = MockPage::new().with_eval(Err(WebPageError::Timeout));
+        let gate = WriteGate::new();
+        let req = request(VerifyKind::Passport, like_pending());
+        let outcome = run_verification(&page, &gate, &req, RESEND_TIMEOUT);
+        match &outcome {
+            VerifyOutcome::Resent(Err(WriteFailure::Unconfirmed(msg))) => {
+                assert_eq!(msg, crate::write::MSG_WRITE_UNCONFIRMED);
+            }
+            other => panic!("expected Unconfirmed, got {other:?}"),
+        }
+        assert_eq!(
+            page.eval_calls.load(Ordering::SeqCst),
+            1,
+            "no cascade retry"
+        );
+        let transition = verify_terminal_transition(VerifyKind::Passport, &outcome);
+        assert!(!transition.apply_success);
+        assert_eq!(
+            transition.error.as_deref(),
+            Some(crate::write::MSG_WRITE_UNCONFIRMED)
+        );
+    }
+
+    #[test]
+    fn open_verify_timeout_returns_timeout_message_without_resend() {
+        let page = MockPage::new()
+            .with_open_error(WebPageError::Timeout)
+            .with_eval(Ok(ok_reply_raw()));
+        let gate = WriteGate::new();
+        let req = request(VerifyKind::Passport, like_pending());
+        let outcome = run_verification(&page, &gate, &req, RESEND_TIMEOUT);
+        match &outcome {
+            VerifyOutcome::Message(msg) => assert_eq!(msg, MSG_VERIFY_TIMEOUT),
+            other => panic!("expected Message(超时), got {other:?}"),
+        }
+        assert_eq!(page.open_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(page.eval_calls.load(Ordering::SeqCst), 0);
+        let transition = verify_terminal_transition(VerifyKind::Captcha, &outcome);
+        assert!(!transition.apply_success);
+        assert!(!transition.on_page_until);
+        assert_eq!(transition.error.as_deref(), Some(MSG_VERIFY_TIMEOUT));
     }
 
     #[test]
@@ -1350,6 +1545,12 @@ mod tests {
         assert!(
             write_failure_message(&WriteFailure::Web("等待抖音网页超时".into()))
                 .contains("等待抖音网页超时")
+        );
+        assert_eq!(
+            write_failure_message(&WriteFailure::Unconfirmed(
+                crate::write::MSG_WRITE_UNCONFIRMED.into()
+            )),
+            crate::write::MSG_WRITE_UNCONFIRMED
         );
     }
     // --- 后台读取编排（纯闭包 mock） ---

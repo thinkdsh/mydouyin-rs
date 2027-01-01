@@ -13,11 +13,13 @@ use std::time::Duration;
 
 use mydouyin_api::web::{
     build_resend_js, build_write_endpoint, build_write_js, parse_write_reply, passport_decision,
-    WebPage, WritePriority, WriteReply, WriteRequest,
+    WebPage, WebPageError, WritePriority, WriteReply, WriteRequest,
 };
 
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_RETRY_DELAY: Duration = Duration::from_secs(1);
+/// 写操作结果未确认（求值超时）：请求可能已经到达抖音，自动重试可能造成重复副作用。
+pub const MSG_WRITE_UNCONFIRMED: &str = "写操作未确认，请刷新后确认";
 
 #[derive(Debug, Clone)]
 pub struct PendingWrite {
@@ -43,6 +45,8 @@ pub enum WriteFailure {
     VerifyCaptcha {
         pending: PendingWrite,
     },
+    /// 写请求求值超时，结果未知（可能已生效也可能未生效）；不自动重试以避免重复点赞/评论。
+    Unconfirmed(String),
     Web(String),
 }
 
@@ -124,6 +128,8 @@ impl Drop for GateGuard<'_> {
 ///
 /// - 登录失效（status_code=8）、签名未就绪（notReady）、身份验证（passport verify）、
 ///   验证码拦截（verify）均立即返回，不重试；
+/// - `eval_js` 返回 [`WebPageError::Timeout`] 时写请求可能已在页面发出，自动重试可能造成
+///   重复副作用（重复点赞/评论/关注），因此返回 [`WriteFailure::Unconfirmed`] 且不重试；
 /// - 其余可重试回复按 `req.tries`（至少 1 次）重试，每次重试前等待 `retry_delay`。
 pub fn send_write(
     page: &dyn WebPage,
@@ -145,6 +151,10 @@ pub fn send_write(
         }
         let raw = match page.eval_js(&js, WRITE_TIMEOUT) {
             Ok(raw) => raw,
+            // 求值超时无法判断请求是否已生效：不自动重试，避免重复副作用。
+            Err(WebPageError::Timeout) => {
+                return Err(WriteFailure::Unconfirmed(MSG_WRITE_UNCONFIRMED.to_string()));
+            }
             Err(e) => {
                 last = e.to_string();
                 continue;
@@ -348,6 +358,31 @@ mod tests {
         assert!(scripts[0].contains("/aweme/v1/web/commit/item/digg/?device_platform=webapp"));
         assert!(scripts[0].contains("aweme_id=1"));
         assert!(scripts[0].contains("signingReady"));
+    }
+
+    #[test]
+    fn eval_timeout_is_unconfirmed_without_retry() {
+        let page = MockPage::new(vec![Err(WebPageError::Timeout), ok_reply()]);
+        let req = like_req(3);
+        match send(&page, &req) {
+            Err(WriteFailure::Unconfirmed(msg)) => {
+                assert_eq!(msg, MSG_WRITE_UNCONFIRMED);
+                assert!(msg.contains("写操作未确认"));
+            }
+            other => panic!("expected Unconfirmed, got {other:?}"),
+        }
+        assert_eq!(page.script_count(), 1, "timeout must not retry write");
+    }
+
+    #[test]
+    fn non_timeout_eval_error_still_retries() {
+        let page = MockPage::new(vec![
+            Err(WebPageError::Unavailable("busy".into())),
+            ok_reply(),
+        ]);
+        let req = like_req(3);
+        assert!(send(&page, &req).is_ok());
+        assert_eq!(page.script_count(), 2);
     }
 
     #[test]

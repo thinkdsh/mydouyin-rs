@@ -32,10 +32,11 @@ use crate::cookies::{self, Cookie};
 use crate::history::{resume_position_ms, HistoryEntry, HistoryStore};
 use crate::settings::Settings;
 use crate::verify::{
-    cookies_from_pairs, execute_read, fetch_read_json_bytes as page_json_bytes, read_via_page,
-    run_verification_cancellable, sync_web_cookies, verify_hint, verify_terminal_transition,
-    write_failure_message, ReadPurpose, VerificationRequest, VerifyKind, VerifyOutcome,
-    MSG_READ_CANCELLED, MSG_VERIFY_INCOMPLETE, ON_PAGE_WINDOW, RESEND_TIMEOUT, VERIFY_PAGE_TIMEOUT,
+    apply_cookie_snapshot, cookies_from_pairs, execute_read,
+    fetch_read_json_bytes as page_json_bytes, read_via_page, run_verification_cancellable,
+    verify_hint, verify_terminal_transition, write_failure_message, CookieSnapshot, ReadPurpose,
+    VerificationRequest, VerifyKind, VerifyOutcome, MSG_READ_CANCELLED, MSG_VERIFY_INCOMPLETE,
+    MSG_VERIFY_TIMEOUT, ON_PAGE_WINDOW, RESEND_TIMEOUT, VERIFY_PAGE_TIMEOUT,
 };
 pub use crate::verify::{CommentDraft, ImageAttachment, InteractionSnapshot, WriteContext};
 use crate::write::{send_write, PendingWrite, WriteFailure, WriteGate, DEFAULT_RETRY_DELAY};
@@ -82,6 +83,13 @@ const MSG_ACCOUNT_SWITCHED: &str = "账号已切换，操作已取消";
 const DRAIN_WAIT_TIMEOUT: Duration = Duration::from_secs(20);
 /// 退出时等待后台关闭宿主的上限（不在 core 线程调用 page.close）。
 const SHUTDOWN_DRAIN_WAIT: Duration = Duration::from_secs(5);
+/// 读取触发的验证窗口已关闭、正在重试读取的中性提示（不宣称验证完成）。
+const MSG_VERIFY_WINDOW_CLOSED: &str = "验证窗口已关闭，正在重试";
+/// 读取触发验证的挂起超时（验证窗口 180s + 窗口清理/事件回传余量 30s），
+/// 超过后清理 pending_verify，避免读取线程异常导致写入/读取永久被拒。
+const READ_VERIFY_EXPIRY: Duration = Duration::from_secs(210);
+/// `read_results` 队列上限（超出时丢弃最旧结果；`CoreEvent::ReadData` 仍逐个发出）。
+const READ_RESULTS_LIMIT: usize = 64;
 
 /// 供 UI 展示的账号视图（不含 Cookie 等敏感值）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -167,6 +175,8 @@ pub enum CoreEvent {
         message: Option<String>,
     },
     /// 后台页面读取结果（Task 6 评论/回复/表情/弹幕读取消费；当前 UI 仅透传占位）。
+    /// 账号已切换/代次过期的读取结果不会交付旧账号数据，而是以“账号已切换，操作已取消”
+    /// 错误结束该任务。
     ReadData {
         purpose: ReadPurpose,
         result: Result<Vec<u8>, String>,
@@ -491,6 +501,45 @@ pub fn write_result_applies(
     outcome_session == current_session && outcome_generation == current_generation
 }
 
+/// 读取验证启动守卫（纯逻辑，可离线单测）：返回 Err(固定中文提示)。
+fn read_verify_start_guard(
+    pending_busy: bool,
+    login_busy: bool,
+    draining: bool,
+    applies: bool,
+) -> Result<(), &'static str> {
+    if pending_busy {
+        return Err(MSG_VERIFY_BUSY);
+    }
+    if login_busy {
+        return Err(MSG_WRITE_LOGIN_BUSY);
+    }
+    if !applies {
+        return Err(MSG_READ_CANCELLED);
+    }
+    if draining {
+        return Err(MSG_PAGE_DRAINING);
+    }
+    Ok(())
+}
+
+/// 读取验证后重试成功才延长页内读取窗口（仅 `verified && result.is_ok()`）。
+fn read_done_extends_window(verified: bool, result_ok: bool) -> bool {
+    verified && result_ok
+}
+
+/// 有界写入读取结果队列：超过上限时丢弃最旧条目（`CoreEvent::ReadData` 仍逐个发出）。
+fn push_read_result_bounded(
+    queue: &mut VecDeque<(ReadPurpose, Result<Vec<u8>, String>)>,
+    item: (ReadPurpose, Result<Vec<u8>, String>),
+    limit: usize,
+) {
+    while queue.len() >= limit {
+        queue.pop_front();
+    }
+    queue.push_back(item);
+}
+
 fn login_error_message(e: &WebError) -> String {
     match e {
         WebError::Timeout => "登录超时，请重试".to_string(),
@@ -648,11 +697,11 @@ enum InternalEvent {
         ctx: WriteContext,
         outcome: VerifyOutcome,
     },
-    /// 后台线程完成页面 Cookie 同步（core 据此刷新请求快照，不阻塞 core）。
-    CookieSynced {
+    /// 后台线程只读取页面 Cookie 并把快照回传 core；所有存储写入都在 core 线程校验后执行。
+    CookieSnapshot {
         session: String,
         generation: u64,
-        changed: bool,
+        pairs: Vec<(String, String)>,
     },
     /// 后台关闭线程已把旧宿主彻底关闭（清除 draining 标记）。
     PageClosed { session: String, token: u64 },
@@ -660,20 +709,32 @@ enum InternalEvent {
     ReadVerifyStart {
         session: String,
         generation: u64,
+        token: u64,
         scene: String,
         cancel: Arc<AtomicBool>,
         ack: Sender<Result<(), String>>,
     },
-    /// 读取任务的可见验证窗口已关闭（ok 表示窗口正常完成且未被取消）。
+    /// 读取线程等待 ack 超时：清理可能已安装但无人消费的 pending_verify（按 token 匹配）。
+    ReadVerifyAbort {
+        session: String,
+        generation: u64,
+        token: u64,
+    },
+    /// 读取任务的可见验证窗口已关闭（ok 表示窗口被用户关闭且未被取消；message 为失败提示）。
     ReadVerifyFinished {
         session: String,
         generation: u64,
+        token: u64,
         ok: bool,
+        message: Option<String>,
     },
-    /// 后台读取任务完成（结果写入队列并转发 `CoreEvent::ReadData`）。
+    /// 后台读取任务完成（携带 session/generation/是否完成验证；core 校验后再交付）。
     ReadDone {
+        session: String,
+        generation: u64,
         purpose: ReadPurpose,
         result: Result<Vec<u8>, String>,
+        verified: bool,
     },
 }
 
@@ -695,7 +756,10 @@ enum PendingVerification {
     Read {
         session: String,
         generation: u64,
+        token: u64,
         cancel: Arc<AtomicBool>,
+        /// 挂起过期时间：超时后由 core 清理，避免异常读取线程永久占用验证槽。
+        expires_at: Instant,
     },
 }
 
@@ -724,44 +788,142 @@ impl PendingVerification {
     fn is_read(&self) -> bool {
         matches!(self, PendingVerification::Read { .. })
     }
+
+    /// 是否匹配指定的读取验证（session/generation/token 全部一致）。
+    fn matches_read(&self, session: &str, generation: u64, token: u64) -> bool {
+        matches!(
+            self,
+            PendingVerification::Read {
+                session: s,
+                generation: g,
+                token: t,
+                ..
+            } if s == session && *g == generation && *t == token
+        )
+    }
+
+    /// 读取验证挂起是否已过期（非读取验证返回 false）。
+    fn read_expired(&self, now: Instant) -> bool {
+        matches!(
+            self,
+            PendingVerification::Read { expires_at, .. } if now >= *expires_at
+        )
+    }
 }
 
-/// 每会话签名页宿主缓存与“正在排空关闭”会话集合。
+/// 每会话签名页宿主的生命周期状态（与后台读写线程共享）。
 ///
-/// 旧宿主关闭在后台线程执行（可能等待验证窗口结束/超时）；在宿主真正退出前，该会话
-/// 处于 draining 状态，拒绝创建第二个共享同一 `user_data_dir` 的宿主或登录环境。
+/// - `pages`：已创建可复用的宿主；
+/// - `draining`：关闭/生命周期切换中（值为尚未完成的关闭 token 集合）。即使没有缓存页面，
+///   `close_page` 也会进入 draining，防止其返回后后台线程又为同一 `user_data_dir` 创建
+///   新宿主，与登录/切换后的 WebView2 环境冲突；
+/// - `opening`：正在创建宿主的后台线程计数。draining 会保持到在途创建结束；创建者在
+///   创建后必须复核 draining（脚本在此窗口内可能进入关闭/登录保留），若已进入则自行
+///   在后台线程关闭新宿主后再结束 opening；
+/// - `reserved`：登录等显式保留（期间拒绝创建页面，但不阻塞登录线程自身的
+///   `wait_for_drain`）。
+#[derive(Default)]
 struct PageRegistry {
     pages: HashMap<String, Arc<WritePageHost>>,
-    draining: HashMap<String, u64>,
+    draining: HashMap<String, HashSet<u64>>,
+    opening: HashMap<String, usize>,
+    reserved: HashMap<String, usize>,
 }
 
 impl PageRegistry {
     fn new() -> Self {
-        Self {
-            pages: HashMap::new(),
-            draining: HashMap::new(),
+        Self::default()
+    }
+
+    /// 会话是否处于 draining（关闭任务未完成，或在途创建尚未退出）。
+    fn is_draining(&self, session: &str) -> bool {
+        self.draining.contains_key(session)
+    }
+
+    /// 是否禁止为该会话创建新宿主（draining 或登录保留）。
+    fn creation_blocked(&self, session: &str) -> bool {
+        self.draining.contains_key(session) || self.reserved.get(session).copied().unwrap_or(0) > 0
+    }
+
+    fn opening_count(&self, session: &str) -> usize {
+        self.opening.get(session).copied().unwrap_or(0)
+    }
+
+    /// 生命周期关闭：无论是否缓存有页面都标记 draining，并移除缓存页面。
+    fn begin_close(&mut self, session: &str, token: u64) -> Option<Arc<WritePageHost>> {
+        self.draining
+            .entry(session.to_string())
+            .or_default()
+            .insert(token);
+        self.pages.remove(session)
+    }
+
+    /// 标记某个关闭 token 已完成；仅当无其它关闭 token 且无在途创建时结束 draining。
+    fn finish_close(&mut self, session: &str, token: u64) -> bool {
+        let Some(tokens) = self.draining.get_mut(session) else {
+            return false;
+        };
+        tokens.remove(&token);
+        let empty = tokens.is_empty();
+        if empty && self.opening_count(session) == 0 {
+            self.draining.remove(session);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 登记一个在途创建（调用方须确认 `!creation_blocked` 且无其它在途创建）。
+    fn begin_opening(&mut self, session: &str) {
+        *self.opening.entry(session.to_string()).or_insert(0) += 1;
+    }
+
+    /// 结束一个在途创建；返回 draining 是否因此清空。
+    fn finish_opening(&mut self, session: &str) -> bool {
+        if let Some(count) = self.opening.get_mut(session) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.opening.remove(session);
+            }
+        }
+        let drained = self.opening_count(session) == 0
+            && self
+                .draining
+                .get(session)
+                .is_some_and(|tokens| tokens.is_empty());
+        if drained {
+            self.draining.remove(session);
+        }
+        drained
+    }
+
+    /// 登录保留：期间拒绝创建页面（但不阻止登录线程等待旧宿主 draining 结束）。
+    fn reserve(&mut self, session: &str) {
+        *self.reserved.entry(session.to_string()).or_insert(0) += 1;
+    }
+
+    fn release(&mut self, session: &str) {
+        if let Some(count) = self.reserved.get_mut(session) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.reserved.remove(session);
+            }
         }
     }
 }
 
-/// 会话是否正在排空旧签名页宿主。
-fn session_draining(draining: &HashMap<String, u64>, session: &str) -> bool {
-    draining.contains_key(session)
+/// 单调递增的 draining token（核心与后台线程共用，避免过期完成事件误清除新标记）。
+static DRAIN_TOKEN_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_drain_token() -> u64 {
+    DRAIN_TOKEN_SEQ.fetch_add(1, Ordering::Relaxed)
 }
 
-/// 记录会话开始排空（返回用于匹配完成的 token）。
-fn mark_draining(draining: &mut HashMap<String, u64>, session: &str, token: u64) {
-    draining.insert(session.to_string(), token);
-}
+/// 单调递增的读取验证 token（用于 ack/abort/finished 精确匹配）。
+static READ_VERIFY_TOKEN_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// 仅当 token 匹配时清除 draining（过期关闭事件不得清除新的排空标记）。
-fn clear_draining_if_token(draining: &mut HashMap<String, u64>, session: &str, token: u64) -> bool {
-    if draining.get(session) == Some(&token) {
-        draining.remove(session);
-        true
-    } else {
-        false
-    }
+fn next_read_verify_token() -> u64 {
+    READ_VERIFY_TOKEN_SEQ.fetch_add(1, Ordering::Relaxed)
 }
 
 /// 删除账号对当前会话/待验证/账号代次的影响（纯逻辑，可离线单测）。
@@ -786,48 +948,198 @@ pub fn remove_account_effect(
     }
 }
 
-/// 共享签名页缓存辅助：取已有宿主或启动新宿主；draining 中的会话直接拒绝。
+/// 共享签名页缓存辅助：取已有宿主或启动新宿主（返回 `(page, created)`）。
 ///
-/// `WritePageHost::start` 仅启动 STA 线程（廉价），WebView2 与 Cookie 写入均在该线程
-/// 内懒执行，因此不会阻塞 core 线程。
+/// 生命周期安全：
+/// - 创建登记/复核均在 registry 锁内进行，`close_page`/登录保留不会被遗漏；
+/// - 创建宿主在锁外进行；若期间会话进入 draining/登录保留，创建者在当前后台线程
+///   先关闭新宿主，再清除在途创建标记（保证登录的 `wait_for_drain` 不会提前放行）；
+/// - 初始 Cookie 推送使用调用方传入的克隆 Cookie（后台线程只读页面，不读写账号存储）。
 fn ensure_page_shared(
     registry: &Arc<Mutex<PageRegistry>>,
     store: &AccountStore,
     session: &str,
-) -> Result<Arc<WritePageHost>, String> {
-    let (page, created) = {
-        let mut reg = registry.lock().unwrap_or_else(|e| e.into_inner());
-        if session_draining(&reg.draining, session) {
-            return Err(MSG_PAGE_DRAINING.to_string());
+    cookie_pairs: &[(String, String)],
+) -> Result<(Arc<WritePageHost>, bool), String> {
+    let deadline = Instant::now() + DRAIN_WAIT_TIMEOUT;
+    loop {
+        let start_create = {
+            let mut reg = registry.lock().unwrap_or_else(|e| e.into_inner());
+            if reg.creation_blocked(session) {
+                return Err(MSG_PAGE_DRAINING.to_string());
+            }
+            if let Some(page) = reg.pages.get(session) {
+                return Ok((page.clone(), false));
+            }
+            if reg.opening_count(session) > 0 {
+                false
+            } else {
+                reg.begin_opening(session);
+                true
+            }
+        };
+        if !start_create {
+            if Instant::now() >= deadline {
+                return Err(MSG_PAGE_DRAINING.to_string());
+            }
+            thread::sleep(Duration::from_millis(10));
+            continue;
         }
-        match reg.pages.get(session) {
-            Some(page) => (page.clone(), false),
-            None => {
-                let dir = store.webview_dir(session)?;
-                let page =
-                    WritePageHost::start(dir).map_err(|e| format!("启动抖音网页失败：{e}"))?;
-                reg.pages.insert(session.to_string(), page.clone());
-                (page, true)
+        let created = (|| -> Result<Arc<WritePageHost>, String> {
+            let dir = store.webview_dir(session)?;
+            WritePageHost::start(dir).map_err(|e| format!("启动抖音网页失败：{e}"))
+        })();
+        let new_page = match created {
+            Ok(page) => page,
+            Err(e) => {
+                let mut reg = registry.lock().unwrap_or_else(|e| e.into_inner());
+                reg.finish_opening(session);
+                return Err(e);
+            }
+        };
+        enum Finalize {
+            Installed,
+            Aborted,
+            Existing(Arc<WritePageHost>),
+        }
+        let fin = {
+            let mut reg = registry.lock().unwrap_or_else(|e| e.into_inner());
+            if reg.creation_blocked(session) {
+                Finalize::Aborted
+            } else if let Some(page) = reg.pages.get(session) {
+                Finalize::Existing(page.clone())
+            } else {
+                reg.pages.insert(session.to_string(), new_page.clone());
+                Finalize::Installed
+            }
+        };
+        match fin {
+            Finalize::Aborted => {
+                // 已在后台线程：先关闭新宿主，再清在途标记（可能同时清除 draining）。
+                new_page.close_and_join();
+                let mut reg = registry.lock().unwrap_or_else(|e| e.into_inner());
+                reg.finish_opening(session);
+                return Err(MSG_PAGE_DRAINING.to_string());
+            }
+            Finalize::Existing(page) => {
+                new_page.close_and_join();
+                let mut reg = registry.lock().unwrap_or_else(|e| e.into_inner());
+                reg.finish_opening(session);
+                if reg.creation_blocked(session) {
+                    return Err(MSG_PAGE_DRAINING.to_string());
+                }
+                return Ok((page, false));
+            }
+            Finalize::Installed => {
+                if !cookie_pairs.is_empty() && new_page.write_cookies(cookie_pairs).is_err() {
+                    eprintln!("cookie sync to page failed");
+                }
+                // Cookie 推送可能耗时；期间 core 可能已关闭/保留该会话，必须复核。
+                let (blocked, removed_from_cache) = {
+                    let mut reg = registry.lock().unwrap_or_else(|e| e.into_inner());
+                    let blocked = reg.is_draining(session) || reg.creation_blocked(session);
+                    if blocked {
+                        let still = reg
+                            .pages
+                            .get(session)
+                            .is_some_and(|p| Arc::ptr_eq(p, &new_page));
+                        if still {
+                            reg.pages.remove(session);
+                        }
+                        (true, still)
+                    } else {
+                        (false, false)
+                    }
+                };
+                if blocked {
+                    if removed_from_cache {
+                        new_page.close_and_join();
+                    }
+                    let mut reg = registry.lock().unwrap_or_else(|e| e.into_inner());
+                    reg.finish_opening(session);
+                    return Err(MSG_PAGE_DRAINING.to_string());
+                }
+                let mut reg = registry.lock().unwrap_or_else(|e| e.into_inner());
+                // 释放锁到重新获取之间 close_page 可能已移除页面并开始关闭。
+                if reg.is_draining(session) || reg.creation_blocked(session) {
+                    reg.finish_opening(session);
+                    return Err(MSG_PAGE_DRAINING.to_string());
+                }
+                reg.finish_opening(session);
+                return Ok((new_page, true));
             }
         }
-    };
-    if created {
-        push_cookies_blocking(&page, store, session);
     }
-    Ok(page)
 }
 
-/// 把存储 Cookie 写入页面（后台线程调用；best-effort，不打印任何 Cookie 值）。
-fn push_cookies_blocking(page: &WritePageHost, store: &AccountStore, session: &str) {
-    let Ok(cookies) = store.load_cookies(session) else {
-        return;
+/// 后台任务发现“刚创建的页面”所属会话已过期/切换时：移出缓存并在当前后台线程关闭。
+///
+/// 关闭期间临时标记 draining，避免另一后台线程并发创建同一 `user_data_dir` 的新宿主。
+fn discard_created_page(
+    registry: &Arc<Mutex<PageRegistry>>,
+    session: &str,
+    page: Arc<WritePageHost>,
+) {
+    let token = next_drain_token();
+    let removed = {
+        let mut reg = registry.lock().unwrap_or_else(|e| e.into_inner());
+        let matches = reg
+            .pages
+            .get(session)
+            .is_some_and(|p| Arc::ptr_eq(p, &page));
+        // registry 与当前线程各持一个 Arc；若已有其它任务拿到同一页面（例如切换回该
+        // 会话后新任务复用），不再关闭它，避免关闭正在使用的页面。
+        if matches && Arc::strong_count(&page) <= 2 {
+            let _ = reg.begin_close(session, token);
+            true
+        } else {
+            false
+        }
     };
-    if cookies.is_empty() {
-        return;
+    if removed {
+        page.close_and_join();
+        let mut reg = registry.lock().unwrap_or_else(|e| e.into_inner());
+        reg.finish_close(session, token);
     }
-    let pairs: Vec<(String, String)> = cookies.into_iter().map(|c| (c.name, c.value)).collect();
-    if page.write_cookies(&pairs).is_err() {
-        eprintln!("cookie sync to page failed");
+}
+
+/// 后台页面关闭任务：关闭旧宿主（可能等待验证窗口结束/超时）并清除 draining。
+///
+/// 使用 RAII 守卫：即使关闭过程 panic，也会按 token 清除 draining 并通知 core。
+fn run_page_close(
+    page: Option<Arc<WritePageHost>>,
+    registry: Arc<Mutex<PageRegistry>>,
+    session: String,
+    token: u64,
+    tx: Sender<InternalEvent>,
+) {
+    struct FinishGuard {
+        registry: Arc<Mutex<PageRegistry>>,
+        session: String,
+        token: u64,
+        tx: Sender<InternalEvent>,
+    }
+    impl Drop for FinishGuard {
+        fn drop(&mut self) {
+            {
+                let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = reg.finish_close(&self.session, self.token);
+            }
+            let _ = self.tx.send(InternalEvent::PageClosed {
+                session: self.session.clone(),
+                token: self.token,
+            });
+        }
+    }
+    let _guard = FinishGuard {
+        registry,
+        session,
+        token,
+        tx,
+    };
+    if let Some(page) = page {
+        page.close_and_join();
+        drop(page);
     }
 }
 
@@ -836,26 +1148,40 @@ struct ReadPageCache {
     registry: Arc<Mutex<PageRegistry>>,
     store: AccountStore,
     session: String,
+    /// 本次任务开始时克隆的存储 Cookie（后台线程不读取账号存储）。
+    cookies: Vec<(String, String)>,
     page: RefCell<Option<Arc<WritePageHost>>>,
 }
 
 impl ReadPageCache {
-    fn new(registry: Arc<Mutex<PageRegistry>>, store: AccountStore, session: String) -> Self {
+    fn new(
+        registry: Arc<Mutex<PageRegistry>>,
+        store: AccountStore,
+        session: String,
+        cookies: Vec<(String, String)>,
+    ) -> Self {
         Self {
             registry,
             store,
             session,
+            cookies,
             page: RefCell::new(None),
         }
     }
 
-    fn get(&self) -> Result<Arc<WritePageHost>, String> {
+    /// 获取（或创建）页面；返回 `(page, created)`，`created=true` 时过期任务需负责清理。
+    fn get(&self) -> Result<(Arc<WritePageHost>, bool), String> {
         if let Some(page) = self.page.borrow().clone() {
-            return Ok(page);
+            return Ok((page, false));
         }
-        let page = ensure_page_shared(&self.registry, &self.store, &self.session)?;
+        let (page, created) =
+            ensure_page_shared(&self.registry, &self.store, &self.session, &self.cookies)?;
         *self.page.borrow_mut() = Some(page.clone());
-        Ok(page)
+        Ok((page, created))
+    }
+
+    fn clear(&self) {
+        *self.page.borrow_mut() = None;
     }
 
     fn current(&self) -> Option<Arc<WritePageHost>> {
@@ -878,7 +1204,7 @@ fn wait_for_drain(registry: &Arc<Mutex<PageRegistry>>, session: &str, timeout: D
     loop {
         let draining = {
             let reg = registry.lock().unwrap_or_else(|e| e.into_inner());
-            session_draining(&reg.draining, session)
+            reg.is_draining(session)
         };
         if !draining {
             return true;
@@ -978,10 +1304,10 @@ struct CoreState {
     /// 后台写/验证线程回传通道。
     task_tx: Sender<InternalEvent>,
     task_rx: Receiver<InternalEvent>,
-    /// 每账号签名页宿主缓存与 draining 集合（与后台读写线程共享）。
+    /// 每账号签名页宿主缓存与生命周期状态（与后台读写线程共享）。
     page_registry: Arc<Mutex<PageRegistry>>,
-    /// 下一个 draining token（只增不减，避免过期关闭事件误清除新标记）。
-    next_drain_token: u64,
+    /// 登录期间被保留（禁止创建页面）的会话（用于登录结束/失败时释放保留）。
+    login_reserved_session: Option<String>,
     /// 当前进行中的验证（一次只允许一个；写验证或读取验证）。
     pending_verify: Option<PendingVerification>,
     /// Captcha 验证通过后的页内读取窗口截止时间。
@@ -1060,7 +1386,7 @@ impl CoreState {
             task_tx,
             task_rx,
             page_registry: Arc::new(Mutex::new(PageRegistry::new())),
-            next_drain_token: 0,
+            login_reserved_session: None,
             pending_verify: None,
             on_page_until: None,
             generation_shared: Arc::new(AtomicU64::new(0)),
@@ -1157,17 +1483,58 @@ impl CoreState {
 
     fn session_draining(&self, session: &str) -> bool {
         let reg = self.page_registry.lock().unwrap_or_else(|e| e.into_inner());
-        session_draining(&reg.draining, session)
+        reg.is_draining(session)
     }
 
-    /// 后台线程把存储 Cookie 推入指定会话已有页面（best-effort，不在 core 线程阻塞）。
-    fn push_cookies_to_page_async(&self, page: Arc<WritePageHost>, session: &str) {
-        let store = self.account_store.clone();
-        let session_owned = session.to_string();
+    /// 登录保留会话：期间后台线程的 `ensure_page_shared` 拒绝为该会话创建页面。
+    fn reserve_login_session(&mut self, session: &str) {
+        {
+            let mut reg = self.page_registry.lock().unwrap_or_else(|e| e.into_inner());
+            reg.reserve(session);
+        }
+        self.login_reserved_session = Some(session.to_string());
+    }
+
+    fn release_login_reservation(&mut self, session: &str) {
+        {
+            let mut reg = self.page_registry.lock().unwrap_or_else(|e| e.into_inner());
+            reg.release(session);
+        }
+        if self.login_reserved_session.as_deref() == Some(session) {
+            self.login_reserved_session = None;
+        }
+    }
+
+    fn release_current_login_reservation(&mut self) {
+        if let Some(session) = self.login_reserved_session.take() {
+            let mut reg = self.page_registry.lock().unwrap_or_else(|e| e.into_inner());
+            reg.release(&session);
+        }
+    }
+
+    /// 在 core 线程读取存储 Cookie（克隆为 name/value 对），供后台线程推入页面/新建页面使用。
+    fn stored_cookie_pairs(&self, session: &str) -> Vec<(String, String)> {
+        self.account_store
+            .load_cookies(session)
+            .map(|list| {
+                list.into_iter()
+                    .map(|c| (c.name, c.value))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    }
+
+    /// 后台线程把克隆后的存储 Cookie 推入指定会话已有页面（best-effort，不读写账号存储）。
+    fn push_cookies_to_page_async(&self, page: Arc<WritePageHost>, pairs: Vec<(String, String)>) {
+        if pairs.is_empty() {
+            return;
+        }
         let spawned = thread::Builder::new()
             .name("mydouyin-cookie-push".to_string())
             .spawn(move || {
-                push_cookies_blocking(page.as_ref(), &store, &session_owned);
+                if page.write_cookies(&pairs).is_err() {
+                    eprintln!("cookie sync to page failed");
+                }
             });
         if spawned.is_err() {
             eprintln!("cookie push thread failed");
@@ -1177,53 +1544,46 @@ impl CoreState {
     /// 若会话已有缓存的签名页，后台把存储 Cookie 推入页面（登录/导入/切换后调用）。
     fn sync_stored_cookies_to_page(&self, session: &str) {
         if let Some(page) = self.cached_page(session) {
-            self.push_cookies_to_page_async(page, session);
+            let pairs = self.stored_cookie_pairs(session);
+            self.push_cookies_to_page_async(page, pairs);
         }
     }
 
     /// 关闭并移除指定会话的签名页宿主（后台线程执行真正 close/等待退出）。
     ///
-    /// 旧宿主在真正退出前该会话保持 draining：期间拒绝同会话重建页面/登录/写入，
-    /// 避免同一 `user_data_dir` 出现第二个 WebView2 环境。
+    /// 即使当前没有缓存页面也会为该会话进入 draining：防止关闭返回后，之前已提交但尚未
+    /// 开始创建页面的后台写/读线程又为同一 `user_data_dir` 创建第二个 WebView2 环境。
     fn close_page(&mut self, session: &str) {
-        self.next_drain_token = self.next_drain_token.wrapping_add(1);
-        let token = self.next_drain_token;
+        let token = next_drain_token();
         let page = {
             let mut reg = self.page_registry.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(page) = reg.pages.remove(session) else {
-                return;
-            };
-            mark_draining(&mut reg.draining, session, token);
-            page
+            reg.begin_close(session, token)
         };
         let tx = self.task_tx.clone();
         let registry = self.page_registry.clone();
         let session_owned = session.to_string();
+        let page_for_spawn = page.clone();
         let spawned = thread::Builder::new()
             .name("mydouyin-page-close".to_string())
             .spawn(move || {
                 // 可能等待可见验证窗口结束/超时（最长 180s），因此必须在后台线程执行。
-                page.close_and_join();
-                drop(page);
-                // 先直接清除共享 draining（core 退出等待时也能看到），再通知 core。
-                {
-                    let mut reg = registry.lock().unwrap_or_else(|e| e.into_inner());
-                    let _ = clear_draining_if_token(&mut reg.draining, &session_owned, token);
-                }
-                let _ = tx.send(InternalEvent::PageClosed {
-                    session: session_owned,
-                    token,
-                });
+                run_page_close(page_for_spawn, registry, session_owned, token, tx);
             });
         if spawned.is_err() {
-            // 极端资源不足：无法创建后台关闭线程，清除 draining 避免同会话永久被拒。
+            // 极端资源不足：无法创建后台关闭线程。发送 Close 后泄漏宿主 Arc，避免在 core
+            // 线程 Join/等待阻塞；STA 线程收到 Close 后自行销毁 WebView2 并退出。
+            // 仍在途的创建者会看到 draining 并自行关闭新宿主。
+            if let Some(page) = page {
+                page.request_close_no_wait();
+                std::mem::forget(page);
+            }
             self.handle_page_closed(session, token);
         }
     }
 
     fn handle_page_closed(&mut self, session: &str, token: u64) {
         let mut reg = self.page_registry.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = clear_draining_if_token(&mut reg.draining, session, token);
+        let _ = reg.finish_close(session, token);
     }
 
     fn close_all_pages(&mut self) {
@@ -1269,42 +1629,51 @@ impl CoreState {
         });
     }
 
-    /// 页面 → 账号存储 Cookie 同步（后台线程执行，不阻塞 core；结果经内部事件回传）。
+    /// 页面 → 账号存储 Cookie 同步（后台线程只读取 `page.cookies()` 并把快照发回 core；
+    /// 所有存储写入在 core 线程校验代次/账号存在后执行，避免 TOCTOU 覆盖镜像或复活已删账号）。
     fn sync_session_cookies_async(&mut self, session: &str) {
         let Some(page) = self.cached_page(session) else {
             return;
         };
-        let store = self.account_store.clone();
-        let mut accounts = self.accounts.clone();
         let session_owned = session.to_string();
         let generation = self.account_generation;
-        let gen_shared = self.generation_shared.clone();
         let tx = self.task_tx.clone();
         let spawned = thread::Builder::new()
-            .name("mydouyin-cookie-sync".to_string())
+            .name("mydouyin-cookie-read".to_string())
             .spawn(move || {
-                // 账号已切换时只写会话文件，不刷新可能属于新当前账号的 cookies.json 镜像。
-                if gen_shared.load(Ordering::Relaxed) != generation {
-                    accounts.current.clear();
+                if let Ok(pairs) = page.cookies() {
+                    let _ = tx.send(InternalEvent::CookieSnapshot {
+                        session: session_owned,
+                        generation,
+                        pairs,
+                    });
                 }
-                let changed = matches!(
-                    sync_web_cookies(page.as_ref(), &store, &mut accounts, &session_owned),
-                    Ok(true)
-                );
-                let _ = tx.send(InternalEvent::CookieSynced {
-                    session: session_owned,
-                    generation,
-                    changed,
-                });
             });
         if spawned.is_err() {
             eprintln!("cookie sync thread failed");
         }
     }
 
-    fn handle_cookie_synced(&mut self, session: &str, generation: u64, changed: bool) {
-        if changed && session == self.accounts.current && generation == self.account_generation {
-            self.refresh_cookie_snapshot();
+    fn handle_cookie_snapshot(
+        &mut self,
+        session: &str,
+        generation: u64,
+        pairs: Vec<(String, String)>,
+    ) {
+        let snapshot = CookieSnapshot {
+            session: session.to_string(),
+            generation,
+            pairs,
+        };
+        match apply_cookie_snapshot(
+            &snapshot,
+            &self.account_store,
+            &self.accounts,
+            self.account_generation,
+        ) {
+            Ok(true) if session == self.accounts.current => self.refresh_cookie_snapshot(),
+            Ok(_) => {}
+            Err(_) => eprintln!("cookie snapshot apply failed"),
         }
     }
 
@@ -1328,8 +1697,11 @@ impl CoreState {
     }
 
     fn push_read_result(&mut self, purpose: ReadPurpose, result: Result<Vec<u8>, String>) {
-        self.read_results
-            .push_back((purpose.clone(), result.clone()));
+        push_read_result_bounded(
+            &mut self.read_results,
+            (purpose.clone(), result.clone()),
+            READ_RESULTS_LIMIT,
+        );
         let _ = self.evt_tx.send(CoreEvent::ReadData { purpose, result });
     }
 
@@ -1339,11 +1711,13 @@ impl CoreState {
     /// - 未处于页内读取窗口时先走直接 HTTP（当前账号 Cookie 快照）；
     /// - 页内读取窗口内或触发可见验证后经签名页 `page_get` 读取；
     /// - 直接 HTTP 返回 `Verify/Empty/NotJson/Status 403` 或页内读取返回 `Verify` 时，
-    ///   发出 `VerifyRequired{Captcha}` 并后台打开可见验证窗口，完成后开启 180s 页内读取
-    ///   窗口并重试读取一次；
-    /// - 成功/验证窗口关闭后后台同步页面 Cookie 到账号存储；
-    /// - 结果经 `InternalEvent::ReadDone` 回到 core：写入 `read_results` 队列并发出
-    ///   `CoreEvent::ReadData { purpose, result }`。
+    ///   发出 `VerifyRequired{Captcha}` 并后台打开可见验证窗口，用户关闭窗口后重试读取
+    ///   一次；只有重试成功（`ReadDone{verified:true}` 且成功）才在 core 线程延长 180s
+    ///   页内读取窗口；
+    /// - 后台线程只读取页面 Cookie 并发送 `CookieSnapshot` 快照，不写账号存储；
+    /// - 结果经 `InternalEvent::ReadDone` 回到 core：校验 session/generation 后才写入
+    ///   `read_results` 队列并发出 `CoreEvent::ReadData { purpose, result }`（过期结果以
+    ///   取消错误结束，不交付旧账号数据）。
     #[allow(dead_code)]
     pub fn start_read_task(&mut self, path: String, query: String, purpose: ReadPurpose) {
         let session = self.accounts.current.clone();
@@ -1369,23 +1743,38 @@ impl CoreState {
         let cookie_header = self.api_cookie_snapshot.clone();
         let config_dir = self.config_dir.clone();
         let store = self.account_store.clone();
-        let accounts_snapshot = self.accounts.clone();
+        let cookie_pairs = self.stored_cookie_pairs(&session);
         let registry = self.page_registry.clone();
         let tx = self.task_tx.clone();
         let purpose_thread = purpose.clone();
         let spawned = thread::Builder::new()
             .name("mydouyin-read".to_string())
             .spawn(move || {
-                let cache = ReadPageCache::new(registry, store.clone(), session.clone());
+                let cache = ReadPageCache::new(
+                    registry.clone(),
+                    store.clone(),
+                    session.clone(),
+                    cookie_pairs,
+                );
                 let cancel = Arc::new(AtomicBool::new(false));
                 let is_cancelled = || {
                     cancel.load(Ordering::Relaxed)
                         || gen_shared.load(Ordering::Relaxed) != generation
                 };
+                // 获取页面；若获取期间/之后会话已过期且页面是本次新建的，则在后台线程关闭。
+                let fetch_page = || -> Result<Arc<WritePageHost>, String> {
+                    let (page, created) = cache.get()?;
+                    if is_cancelled() {
+                        if created {
+                            cache.clear();
+                            discard_created_page(&registry, &session, page);
+                        }
+                        return Err(MSG_READ_CANCELLED.to_string());
+                    }
+                    Ok(page)
+                };
                 let direct = || -> Result<Vec<u8>, ApiError> {
-                    if cancel.load(Ordering::Relaxed)
-                        || gen_shared.load(Ordering::Relaxed) != generation
-                    {
+                    if is_cancelled() {
                         return Err(ApiError::Other(MSG_READ_CANCELLED.to_string()));
                     }
                     let mut client = DouyinClient::new(DEFAULT_PROFILE, config_dir.clone());
@@ -1395,43 +1784,37 @@ impl CoreState {
                         client.ensure_anonymous()?;
                     }
                     let res = client.get_raw(&path, &query);
-                    if cancel.load(Ordering::Relaxed)
-                        || gen_shared.load(Ordering::Relaxed) != generation
-                    {
+                    if is_cancelled() {
                         return Err(ApiError::Other(MSG_READ_CANCELLED.to_string()));
                     }
                     res
                 };
                 let page_get = |p: &str, q: &str| -> Result<Vec<u8>, WebPageError> {
-                    if cancel.load(Ordering::Relaxed)
-                        || gen_shared.load(Ordering::Relaxed) != generation
-                    {
+                    if is_cancelled() {
                         return Err(WebPageError::Unavailable(MSG_READ_CANCELLED.to_string()));
                     }
-                    let page = cache.get().map_err(WebPageError::Unavailable)?;
-                    if cancel.load(Ordering::Relaxed)
-                        || gen_shared.load(Ordering::Relaxed) != generation
-                    {
+                    let page = fetch_page().map_err(WebPageError::Unavailable)?;
+                    if is_cancelled() {
                         return Err(WebPageError::Unavailable(MSG_READ_CANCELLED.to_string()));
                     }
                     let res = page_json_bytes(page.as_ref(), p, q);
-                    if cancel.load(Ordering::Relaxed)
-                        || gen_shared.load(Ordering::Relaxed) != generation
-                    {
+                    if is_cancelled() {
                         return Err(WebPageError::Unavailable(MSG_READ_CANCELLED.to_string()));
                     }
                     res
                 };
+                let verify_token = RefCell::new(0u64);
                 let on_verify_required = || -> Result<(), String> {
-                    if cancel.load(Ordering::Relaxed)
-                        || gen_shared.load(Ordering::Relaxed) != generation
-                    {
+                    if is_cancelled() {
                         return Err(MSG_READ_CANCELLED.to_string());
                     }
+                    let token = next_read_verify_token();
+                    *verify_token.borrow_mut() = token;
                     let (ack_tx, ack_rx) = mpsc::channel::<Result<(), String>>();
                     tx.send(InternalEvent::ReadVerifyStart {
                         session: session.clone(),
                         generation,
+                        token,
                         scene: path.clone(),
                         cancel: cancel.clone(),
                         ack: ack_tx,
@@ -1439,42 +1822,63 @@ impl CoreState {
                     .map_err(|_| MSG_VERIFY_INCOMPLETE.to_string())?;
                     match ack_rx.recv_timeout(Duration::from_secs(2)) {
                         Ok(reply) => reply,
-                        Err(_) => Err(MSG_VERIFY_INCOMPLETE.to_string()),
+                        Err(_) => {
+                            // core 可能在超时后才安装 pending_verify：按 token 撤销它，
+                            // 避免验证槽永久占用（写入/读取一直被拒）。
+                            let _ = tx.send(InternalEvent::ReadVerifyAbort {
+                                session: session.clone(),
+                                generation,
+                                token,
+                            });
+                            Err(MSG_VERIFY_INCOMPLETE.to_string())
+                        }
                     }
                 };
                 let open_verify = || -> Result<(), String> {
-                    let page = match cache.get() {
+                    let token = *verify_token.borrow();
+                    let page = match fetch_page() {
                         Ok(page) => page,
                         Err(msg) => {
                             let _ = tx.send(InternalEvent::ReadVerifyFinished {
                                 session: session.clone(),
                                 generation,
+                                token,
                                 ok: false,
+                                message: Some(msg.clone()),
                             });
                             return Err(msg);
                         }
                     };
-                    if cancel.load(Ordering::Relaxed)
-                        || gen_shared.load(Ordering::Relaxed) != generation
-                    {
+                    if is_cancelled() {
                         let _ = tx.send(InternalEvent::ReadVerifyFinished {
                             session: session.clone(),
                             generation,
+                            token,
                             ok: false,
+                            message: Some(MSG_READ_CANCELLED.to_string()),
                         });
                         return Err(MSG_READ_CANCELLED.to_string());
                     }
                     let res = page.open_verify_page(None, VERIFY_PAGE_TIMEOUT);
-                    let cancelled = cancel.load(Ordering::Relaxed)
-                        || gen_shared.load(Ordering::Relaxed) != generation;
+                    let cancelled = is_cancelled();
                     let ok = res.is_ok() && !cancelled;
+                    let message = match &res {
+                        Ok(()) => None,
+                        Err(WebPageError::Timeout) => Some(MSG_VERIFY_TIMEOUT.to_string()),
+                        Err(_) => Some(MSG_VERIFY_INCOMPLETE.to_string()),
+                    };
                     let _ = tx.send(InternalEvent::ReadVerifyFinished {
                         session: session.clone(),
                         generation,
+                        token,
                         ok,
+                        message,
                     });
                     if res.is_err() {
-                        return Err(MSG_VERIFY_INCOMPLETE.to_string());
+                        return Err(match res {
+                            Err(WebPageError::Timeout) => MSG_VERIFY_TIMEOUT.to_string(),
+                            _ => MSG_VERIFY_INCOMPLETE.to_string(),
+                        });
                     }
                     if cancelled {
                         return Err(MSG_READ_CANCELLED.to_string());
@@ -1485,19 +1889,14 @@ impl CoreState {
                     let Some(page) = cache.existing() else {
                         return;
                     };
-                    let mut accounts = accounts_snapshot.clone();
-                    if gen_shared.load(Ordering::Relaxed) != generation {
-                        accounts.current.clear();
+                    // 后台线程只读取页面 Cookie 并把快照发回 core；不写账号存储。
+                    if let Ok(pairs) = page.cookies() {
+                        let _ = tx.send(InternalEvent::CookieSnapshot {
+                            session: session.clone(),
+                            generation,
+                            pairs,
+                        });
                     }
-                    let changed = matches!(
-                        sync_web_cookies(page.as_ref(), &store, &mut accounts, &session),
-                        Ok(true)
-                    );
-                    let _ = tx.send(InternalEvent::CookieSynced {
-                        session: session.clone(),
-                        generation,
-                        changed,
-                    });
                 };
                 let execution = execute_read(
                     &path,
@@ -1511,8 +1910,11 @@ impl CoreState {
                     sync_cookies,
                 );
                 let _ = tx.send(InternalEvent::ReadDone {
+                    session: session.clone(),
+                    generation,
                     purpose: purpose_thread,
                     result: execution.result,
+                    verified: execution.verified,
                 });
             });
         if spawned.is_err() {
@@ -1560,6 +1962,7 @@ impl CoreState {
         let gen_shared = self.generation_shared.clone();
         let registry = self.page_registry.clone();
         let store = self.account_store.clone();
+        let cookie_pairs = self.stored_cookie_pairs(&session);
         let ctx_thread = ctx.clone();
         let session_thread = session.clone();
         let spawned = thread::Builder::new()
@@ -1569,11 +1972,17 @@ impl CoreState {
                 let result = if stale() {
                     Err(WriteFailure::Web(MSG_ACCOUNT_SWITCHED.to_string()))
                 } else {
-                    match ensure_page_shared(&registry, &store, &session_thread) {
-                        Ok(page) if !stale() => {
+                    match ensure_page_shared(&registry, &store, &session_thread, &cookie_pairs) {
+                        Ok((page, _)) if !stale() => {
                             send_write(page.as_ref(), &gate, &request, DEFAULT_RETRY_DELAY)
                         }
-                        Ok(_) => Err(WriteFailure::Web(MSG_ACCOUNT_SWITCHED.to_string())),
+                        Ok((page, created)) => {
+                            // 创建页面后账号已切换：新建页面在后台线程关闭，避免残留旧会话宿主。
+                            if created {
+                                discard_created_page(&registry, &session_thread, page);
+                            }
+                            Err(WriteFailure::Web(MSG_ACCOUNT_SWITCHED.to_string()))
+                        }
                         Err(msg) => Err(WriteFailure::Web(msg)),
                     }
                 };
@@ -1607,29 +2016,41 @@ impl CoreState {
                     ctx,
                     outcome,
                 }) => self.handle_verify_done(&session, generation, ctx, outcome),
-                Ok(InternalEvent::CookieSynced {
+                Ok(InternalEvent::CookieSnapshot {
                     session,
                     generation,
-                    changed,
-                }) => self.handle_cookie_synced(&session, generation, changed),
+                    pairs,
+                }) => self.handle_cookie_snapshot(&session, generation, pairs),
                 Ok(InternalEvent::PageClosed { session, token }) => {
                     self.handle_page_closed(&session, token)
                 }
                 Ok(InternalEvent::ReadVerifyStart {
                     session,
                     generation,
+                    token,
                     scene,
                     cancel,
                     ack,
-                }) => self.handle_read_verify_start(session, generation, scene, cancel, ack),
+                }) => self.handle_read_verify_start(session, generation, token, scene, cancel, ack),
+                Ok(InternalEvent::ReadVerifyAbort {
+                    session,
+                    generation,
+                    token,
+                }) => self.handle_read_verify_abort(&session, generation, token),
                 Ok(InternalEvent::ReadVerifyFinished {
                     session,
                     generation,
+                    token,
                     ok,
-                }) => self.handle_read_verify_finished(&session, generation, ok),
-                Ok(InternalEvent::ReadDone { purpose, result }) => {
-                    self.push_read_result(purpose, result)
-                }
+                    message,
+                }) => self.handle_read_verify_finished(&session, generation, token, ok, message),
+                Ok(InternalEvent::ReadDone {
+                    session,
+                    generation,
+                    purpose,
+                    result,
+                    verified,
+                }) => self.handle_read_done(&session, generation, purpose, result, verified),
                 Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
             }
         }
@@ -1850,33 +2271,40 @@ impl CoreState {
         &mut self,
         session: String,
         generation: u64,
+        token: u64,
         scene: String,
         cancel: Arc<AtomicBool>,
         ack: Sender<Result<(), String>>,
     ) {
-        if self.pending_verify.is_some() {
-            let _ = ack.send(Err(MSG_VERIFY_BUSY.to_string()));
-            return;
-        }
-        if !write_result_applies(
+        let applies = write_result_applies(
             &session,
             generation,
             &self.accounts.current,
             self.account_generation,
+        );
+        let draining = self.session_draining(&session);
+        if let Err(msg) = read_verify_start_guard(
+            self.pending_verify.is_some(),
+            self.login_busy,
+            draining,
+            applies,
         ) {
-            let _ = ack.send(Err(MSG_READ_CANCELLED.to_string()));
-            return;
-        }
-        if self.session_draining(&session) {
-            let _ = ack.send(Err(MSG_PAGE_DRAINING.to_string()));
+            let _ = ack.send(Err(msg.to_string()));
             return;
         }
         let hint = verify_hint(VerifyKind::Captcha, &scene);
         self.pending_verify = Some(PendingVerification::Read {
-            session,
+            session: session.clone(),
             generation,
+            token,
             cancel,
+            expires_at: Instant::now() + READ_VERIFY_EXPIRY,
         });
+        // 读取线程可能在 ack 返回前已超时放弃等待：此时撤销刚安装的 pending，不弹验证 UI。
+        if ack.send(Ok(())).is_err() {
+            self.pending_verify.take();
+            return;
+        }
         let _ = self.evt_tx.send(CoreEvent::VerifyRequired {
             kind: VerifyKind::Captcha,
             scene,
@@ -1886,14 +2314,56 @@ impl CoreState {
             active: true,
             message: Some(hint),
         });
-        let _ = ack.send(Ok(()));
     }
 
-    fn handle_read_verify_finished(&mut self, session: &str, generation: u64, ok: bool) {
+    /// 读取线程等待 ack 超时：按 token 清理匹配的 pending_verify 并关闭验证 UI 状态。
+    fn handle_read_verify_abort(&mut self, session: &str, generation: u64, token: u64) {
+        let matches = self
+            .pending_verify
+            .as_ref()
+            .is_some_and(|p| p.matches_read(session, generation, token));
+        if !matches {
+            return;
+        }
+        if let Some(pending) = self.pending_verify.take() {
+            pending.cancel_token().store(true, Ordering::Relaxed);
+        }
+        let _ = self.evt_tx.send(CoreEvent::VerifyState {
+            active: false,
+            message: Some(MSG_VERIFY_INCOMPLETE.to_string()),
+        });
+    }
+
+    /// 读取验证挂起过期清理（读取线程异常未发送 finished 时释放验证槽）。
+    fn expire_pending_read_verify(&mut self, now: Instant) {
+        let expired = self
+            .pending_verify
+            .as_ref()
+            .is_some_and(|p| p.read_expired(now));
+        if !expired {
+            return;
+        }
+        if let Some(pending) = self.pending_verify.take() {
+            pending.cancel_token().store(true, Ordering::Relaxed);
+        }
+        let _ = self.evt_tx.send(CoreEvent::VerifyState {
+            active: false,
+            message: Some(MSG_VERIFY_TIMEOUT.to_string()),
+        });
+    }
+
+    fn handle_read_verify_finished(
+        &mut self,
+        session: &str,
+        generation: u64,
+        token: u64,
+        ok: bool,
+        message: Option<String>,
+    ) {
         let matches_pending = self
             .pending_verify
             .as_ref()
-            .is_some_and(|p| p.is_read() && p.session() == session && p.generation() == generation);
+            .is_some_and(|p| p.matches_read(session, generation, token));
         if !matches_pending {
             return;
         }
@@ -1911,17 +2381,44 @@ impl CoreState {
             return;
         }
         if ok {
-            self.extend_on_page_window(Instant::now());
+            // 窗口被用户关闭只代表可能完成验证；页内读取窗口延后到重试 page_get 成功
+            // （`handle_read_done(verified=true, Ok)`）再开启，避免把超时/未通过当成功。
             let _ = self.evt_tx.send(CoreEvent::VerifyState {
                 active: false,
-                message: Some("验证完成".to_string()),
+                message: Some(MSG_VERIFY_WINDOW_CLOSED.to_string()),
             });
         } else {
             let _ = self.evt_tx.send(CoreEvent::VerifyState {
                 active: false,
-                message: Some(MSG_VERIFY_INCOMPLETE.to_string()),
+                message: Some(message.unwrap_or_else(|| MSG_VERIFY_INCOMPLETE.to_string())),
             });
         }
+    }
+
+    /// 读取任务完成：校验账号代次（过期结果不交付旧账号数据），验证后重试成功才延长
+    /// 页内读取窗口，然后交付结果。
+    fn handle_read_done(
+        &mut self,
+        session: &str,
+        generation: u64,
+        purpose: ReadPurpose,
+        result: Result<Vec<u8>, String>,
+        verified: bool,
+    ) {
+        if !write_result_applies(
+            session,
+            generation,
+            &self.accounts.current,
+            self.account_generation,
+        ) {
+            // 过期读取结果：不交付旧账号数据，以取消错误结束该读取任务。
+            self.push_read_result(purpose, Err(MSG_READ_CANCELLED.to_string()));
+            return;
+        }
+        if read_done_extends_window(verified, result.is_ok()) {
+            self.extend_on_page_window(Instant::now());
+        }
+        self.push_read_result(purpose, result);
     }
 
     /// 写成功后的统一收尾（Task 5/7/8 在此按 `ctx` 应用乐观状态并发送对应事件）。
@@ -1950,11 +2447,16 @@ impl CoreState {
             self.set_login_state(false, Some("请先完成当前验证后再登录".to_string()));
             return;
         }
-        // 登录前关闭并移除该会话已有签名页宿主（同一 user_data_dir 避免跨线程重复环境）。
+        // 异常残留的旧保留先释放（正常路径在登录结束/失败时已释放）。
+        self.release_current_login_reservation();
+        // 登录前：先保留该会话（期间拒绝任何后台线程创建页面），再关闭/排空旧宿主，
+        // 避免旧宿主仍存活或后台写/读线程在 close 后新建第二个 WebView2 环境。
+        self.reserve_login_session(&session);
         self.close_page(&session);
         let webview_dir = match self.account_store.webview_dir(&session) {
             Ok(dir) => dir,
             Err(_) => {
+                self.release_login_reservation(&session);
                 self.set_login_state(false, Some("登录窗口启动失败，请重试".to_string()));
                 return;
             }
@@ -1990,7 +2492,10 @@ impl CoreState {
             });
         match spawned {
             Ok(_) => self.account_rx = Some(rx),
-            Err(_) => self.set_login_state(false, Some("登录窗口启动失败，请重试".to_string())),
+            Err(_) => {
+                self.release_login_reservation(&session);
+                self.set_login_state(false, Some("登录窗口启动失败，请重试".to_string()));
+            }
         }
     }
 
@@ -2036,11 +2541,12 @@ impl CoreState {
         match self.account_store.switch(&mut updated, session) {
             Ok(()) => {
                 self.accounts = updated;
-                // 先置取消/清除页内读取窗口，再后台关闭旧页面。
+                // 先置取消/清除页内读取窗口并递增代次，再后台关闭旧页面：保证后台写/读
+                // 线程在 draining 清除后创建页面时也已看到代次变化并自行清理。
                 self.cancel_pending_verification();
+                self.bump_account_generation();
                 self.close_page(&previous);
                 self.sync_stored_cookies_to_page(&self.accounts.current);
-                self.bump_account_generation();
                 self.sync_logged_in_profile();
                 self.refresh_cookie_snapshot();
                 self.emit_accounts();
@@ -2073,11 +2579,12 @@ impl CoreState {
                 if effect.cancel_pending {
                     self.cancel_pending_verification();
                 }
-                self.close_page(session);
-                self.sync_stored_cookies_to_page(&self.accounts.current);
+                // 代次先于关闭递增，避免后台过期任务在 draining 清除后新建旧会话页面。
                 if effect.bump_generation {
                     self.bump_account_generation();
                 }
+                self.close_page(session);
+                self.sync_stored_cookies_to_page(&self.accounts.current);
                 self.sync_logged_in_profile();
                 self.refresh_cookie_snapshot();
                 self.emit_accounts();
@@ -2103,9 +2610,9 @@ impl CoreState {
             Ok(()) => {
                 self.accounts = updated;
                 self.cancel_pending_verification();
+                self.bump_account_generation();
                 self.close_page(&previous);
                 self.sync_stored_cookies_to_page(&self.accounts.current);
-                self.bump_account_generation();
                 self.sync_logged_in_profile();
                 self.refresh_cookie_snapshot();
                 self.emit_accounts();
@@ -2143,6 +2650,8 @@ impl CoreState {
             Ok(dropped) => {
                 self.accounts = updated;
                 self.cancel_pending_verification();
+                // 先递增代次再关闭旧页面，避免过期后台任务在 draining 清除后新建旧宿主。
+                self.bump_account_generation();
                 if previous != session {
                     self.close_page(&previous);
                 }
@@ -2150,7 +2659,6 @@ impl CoreState {
                     self.close_page(old);
                 }
                 self.sync_stored_cookies_to_page(&session);
-                self.bump_account_generation();
                 self.sync_logged_in_profile();
                 self.refresh_cookie_snapshot();
                 self.emit_accounts();
@@ -2189,23 +2697,27 @@ impl CoreState {
 
     fn handle_account_task(&mut self, task: AccountTask) {
         match task {
-            AccountTask::Login { session, result } => match result {
-                Ok(payload) => {
-                    let profile = SelfProfile {
-                        uid: payload.uid,
-                        sec_uid: payload.sec_uid,
-                        nickname: payload.name,
-                        avatar: payload.avatar,
-                    };
-                    self.finish_account_login(
-                        session,
-                        &profile,
-                        &payload.cookies,
-                        "登录失败，请重试",
-                    );
+            AccountTask::Login { session, result } => {
+                // 登录结束（成功或失败）即释放该会话的登录保留，允许随后创建签名页。
+                self.release_login_reservation(&session);
+                match result {
+                    Ok(payload) => {
+                        let profile = SelfProfile {
+                            uid: payload.uid,
+                            sec_uid: payload.sec_uid,
+                            nickname: payload.name,
+                            avatar: payload.avatar,
+                        };
+                        self.finish_account_login(
+                            session,
+                            &profile,
+                            &payload.cookies,
+                            "登录失败，请重试",
+                        );
+                    }
+                    Err(msg) => self.set_login_state(false, Some(msg)),
                 }
-                Err(msg) => self.set_login_state(false, Some(msg)),
-            },
+            }
             AccountTask::Import { result } => self.handle_import_result(result),
         }
     }
@@ -2222,6 +2734,8 @@ impl CoreState {
             Err(TryRecvError::Empty) => {}
             Err(TryRecvError::Disconnected) => {
                 self.account_rx = None;
+                // 线程异常退出也必须释放登录保留，避免该会话永久无法创建页面。
+                self.release_current_login_reservation();
                 if self.login_busy {
                     self.set_login_state(false, Some("账号操作异常中断，请重试".to_string()));
                 }
@@ -2329,9 +2843,9 @@ impl CoreState {
             Ok(()) => {
                 self.accounts = updated;
                 self.cancel_pending_verification();
+                self.bump_account_generation();
                 self.close_page(&previous);
                 self.sync_stored_cookies_to_page(&self.accounts.current);
-                self.bump_account_generation();
                 self.sync_logged_in_profile();
                 self.refresh_cookie_snapshot();
                 self.emit_accounts();
@@ -3737,6 +4251,7 @@ fn run_core(mut state: CoreState) {
         state.poll_account_task();
         state.poll_startup_check();
         state.poll_internal();
+        state.expire_pending_read_verify(Instant::now());
         state.poll_warm();
         state.poll_fetch();
         state.poll_detail();
@@ -4139,24 +4654,173 @@ mod tests {
         assert!(cookies::logged_in(&cs));
     }
     #[test]
-    fn draining_gate_blocks_recreate_until_matching_close_completes() {
-        let mut draining: HashMap<String, u64> = HashMap::new();
-        assert!(!session_draining(&draining, "s1"));
-        mark_draining(&mut draining, "s1", 7);
-        assert!(session_draining(&draining, "s1"));
-        assert!(!session_draining(&draining, "s2"));
-        // 过期关闭事件 token 不匹配：不得清除新的 draining 标记。
-        assert!(!clear_draining_if_token(&mut draining, "s1", 6));
-        assert!(session_draining(&draining, "s1"));
-        // 匹配 token 才清除。
-        assert!(clear_draining_if_token(&mut draining, "s1", 7));
-        assert!(!session_draining(&draining, "s1"));
-        // 再次排空使用新 token。
-        mark_draining(&mut draining, "s1", 8);
-        assert!(!clear_draining_if_token(&mut draining, "s1", 7));
-        assert!(session_draining(&draining, "s1"));
-        assert!(clear_draining_if_token(&mut draining, "s1", 8));
-        assert!(!session_draining(&draining, "s1"));
+    fn registry_close_always_drains_even_without_cached_page() {
+        let mut reg = PageRegistry::new();
+        assert!(!reg.is_draining("s1"));
+        // 无缓存页面也进入 draining，防止 close 返回后后台线程新建宿主。
+        let page = reg.begin_close("s1", 1);
+        assert!(page.is_none());
+        assert!(reg.is_draining("s1"));
+        assert!(reg.creation_blocked("s1"));
+        assert!(!reg.is_draining("s2"));
+        // 关闭完成才清除 draining。
+        assert!(reg.finish_close("s1", 1));
+        assert!(!reg.is_draining("s1"));
+        assert!(!reg.creation_blocked("s1"));
+        // 过期 token 不得清除新的 draining 标记。
+        reg.begin_close("s1", 2);
+        assert!(!reg.finish_close("s1", 1));
+        assert!(reg.is_draining("s1"));
+        assert!(reg.finish_close("s1", 2));
+        assert!(!reg.is_draining("s1"));
+    }
+
+    #[test]
+    fn registry_drain_waits_for_inflight_opening_and_aborted_creation_clears() {
+        let mut reg = PageRegistry::new();
+        // 在途创建开始后，生命周期 close 标记 draining。
+        reg.begin_opening("s1");
+        reg.begin_close("s1", 10);
+        assert!(reg.is_draining("s1"));
+        assert!(reg.creation_blocked("s1"));
+        // 关闭任务先完成：draining 仍保持（在途创建尚未退出）。
+        assert!(!reg.finish_close("s1", 10));
+        assert!(reg.is_draining("s1"));
+        // 创建者看到 draining 后关闭新宿主并结束 opening：此时才真正清空。
+        assert!(reg.finish_opening("s1"));
+        assert!(!reg.is_draining("s1"));
+        assert!(!reg.creation_blocked("s1"));
+        // 反向顺序：创建者先结束 opening，关闭任务后完成才清除。
+        reg.begin_opening("s1");
+        reg.begin_close("s1", 11);
+        assert!(!reg.finish_opening("s1"));
+        assert!(reg.is_draining("s1"));
+        assert!(reg.finish_close("s1", 11));
+        assert!(!reg.is_draining("s1"));
+    }
+
+    #[test]
+    fn registry_multiple_close_tokens_all_must_finish() {
+        let mut reg = PageRegistry::new();
+        reg.begin_close("s1", 1);
+        // 重复关闭（例如切换期间又触发 OpenLogin）不得用新 token 覆盖旧 token。
+        reg.begin_close("s1", 2);
+        assert!(!reg.finish_close("s1", 1));
+        assert!(reg.is_draining("s1"));
+        assert!(reg.finish_close("s1", 2));
+        assert!(!reg.is_draining("s1"));
+    }
+
+    #[test]
+    fn registry_login_reservation_blocks_creation_but_not_drain_wait() {
+        let mut reg = PageRegistry::new();
+        reg.reserve("s1");
+        assert!(reg.creation_blocked("s1"));
+        // 登录保留自身不表现为 draining（登录线程 wait_for_drain 不会被自己的保留阻塞）。
+        assert!(!reg.is_draining("s1"));
+        reg.release("s1");
+        assert!(!reg.creation_blocked("s1"));
+        // 关闭 + 登录保留同时存在：关闭清除后仍因保留拒绝创建。
+        reg.reserve("s1");
+        reg.begin_close("s1", 3);
+        assert!(reg.finish_close("s1", 3));
+        assert!(!reg.is_draining("s1"));
+        assert!(reg.creation_blocked("s1"));
+        reg.release("s1");
+        assert!(!reg.creation_blocked("s1"));
+    }
+
+    #[test]
+    fn read_verify_start_guard_rejects_login_busy_before_opening_window() {
+        assert_eq!(read_verify_start_guard(false, false, false, true), Ok(()));
+        assert_eq!(
+            read_verify_start_guard(true, false, false, true),
+            Err(MSG_VERIFY_BUSY)
+        );
+        // 登录/导入进行中：拒绝读取验证（不打开窗口/不占用验证槽）。
+        assert_eq!(
+            read_verify_start_guard(false, true, false, true),
+            Err(MSG_WRITE_LOGIN_BUSY)
+        );
+        assert_eq!(
+            read_verify_start_guard(false, false, true, true),
+            Err(MSG_PAGE_DRAINING)
+        );
+        assert_eq!(
+            read_verify_start_guard(false, false, false, false),
+            Err(MSG_READ_CANCELLED)
+        );
+    }
+
+    #[test]
+    fn pending_read_verify_matches_token_and_expires() {
+        let now = Instant::now();
+        let pending = PendingVerification::Read {
+            session: "s1".into(),
+            generation: 3,
+            token: 42,
+            cancel: Arc::new(AtomicBool::new(false)),
+            expires_at: now + Duration::from_secs(10),
+        };
+        assert!(pending.matches_read("s1", 3, 42));
+        // 过期 token/会话/代次不得匹配（过期 Abort 不能清掉新的验证）。
+        assert!(!pending.matches_read("s1", 3, 41));
+        assert!(!pending.matches_read("s1", 2, 42));
+        assert!(!pending.matches_read("s2", 3, 42));
+        assert!(!pending.read_expired(now + Duration::from_secs(9)));
+        assert!(pending.read_expired(now + Duration::from_secs(10)));
+        let write_pending = PendingVerification::Write {
+            session: "s1".into(),
+            generation: 3,
+            ctx: WriteContext::Danmaku {
+                video_id: "v".into(),
+                text: "t".into(),
+                at_ms: 0,
+                uid: "u".into(),
+            },
+            request: VerificationRequest {
+                kind: VerifyKind::Captcha,
+                scene: String::new(),
+                decision: String::new(),
+                url: None,
+                pending: PendingWrite {
+                    request: WriteRequest::form(
+                        "/x",
+                        String::new(),
+                        String::new(),
+                        mydouyin_api::web::WriteKind::Like,
+                        1,
+                    ),
+                    resend_js: String::new(),
+                },
+            },
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+        assert!(!write_pending.matches_read("s1", 3, 42));
+        assert!(!write_pending.read_expired(now + Duration::from_secs(1000)));
+    }
+
+    #[test]
+    fn read_window_extends_only_after_verified_successful_retry() {
+        // 验证窗口关闭后：重试失败/被取消不开启窗口；仅重试成功才延长。
+        assert!(!read_done_extends_window(false, true));
+        assert!(!read_done_extends_window(true, false));
+        assert!(!read_done_extends_window(false, false));
+        assert!(read_done_extends_window(true, true));
+        assert_eq!(MSG_VERIFY_WINDOW_CLOSED, "验证窗口已关闭，正在重试");
+    }
+
+    #[test]
+    fn read_results_queue_is_bounded_dropping_oldest() {
+        let mut q: VecDeque<(ReadPurpose, Result<Vec<u8>, String>)> = VecDeque::new();
+        push_read_result_bounded(&mut q, (ReadPurpose::Emojis, Ok(vec![0])), 3);
+        push_read_result_bounded(&mut q, (ReadPurpose::Emojis, Ok(vec![1])), 3);
+        push_read_result_bounded(&mut q, (ReadPurpose::Emojis, Ok(vec![2])), 3);
+        assert_eq!(q.len(), 3);
+        push_read_result_bounded(&mut q, (ReadPurpose::Emojis, Ok(vec![3])), 3);
+        assert_eq!(q.len(), 3);
+        let values: Vec<u8> = q.iter().map(|(_, r)| r.as_ref().unwrap()[0]).collect();
+        assert_eq!(values, vec![1, 2, 3], "oldest result dropped on overflow");
     }
 
     #[test]

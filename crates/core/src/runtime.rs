@@ -166,6 +166,21 @@ pub fn filter_items(items: Vec<FeedItem>, filter_commerce: bool, skip_live: bool
         .collect()
 }
 
+/// 一页抓取是否对当前过滤设置带来“有效进展”：去重后的新增原始条目中，
+/// 至少存在一条未被商单/直播过滤且可播（非直播）的条目。
+/// 新增项全被过滤时视为无进展（保持/推进退避，不重置耗尽提示）。
+pub fn feed_page_made_progress(
+    existing: &[FeedItem],
+    raw: &[FeedItem],
+    filter_commerce: bool,
+    skip_live: bool,
+) -> bool {
+    let mut seen: HashSet<&str> = existing.iter().map(|it| it.id.as_str()).collect();
+    raw.iter().any(|it| {
+        seen.insert(it.id.as_str()) && !it.is_live && keep_item(it, filter_commerce, skip_live)
+    })
+}
+
 /// 从 `from` 出发沿 `dir`（+1/-1）在范围 [0, len) 内寻找相邻的下一个非直播条目。
 /// `from` 本身不参与匹配；只有直播条目或越界时返回 `None`。
 pub fn next_playable_index(items: &[FeedItem], from: usize, dir: i32) -> Option<usize> {
@@ -203,6 +218,12 @@ pub fn retry_action(retried: bool) -> RetryAction {
     } else {
         RetryAction::RefreshDetail
     }
+}
+
+/// 玩家事件错误是否致命：运行期音频错误（`audio:` 前缀）仅降级为视频静音继续播放，
+/// 不应保存进度、销毁播放器、刷新详情或重启视频；视频/打开等错误仍按致命处理。
+pub fn is_fatal_player_error(msg: &str) -> bool {
+    !msg.starts_with("audio:")
 }
 
 /// `PlayHistory` 详情结果是否仍对应当前导航代次（未被后续用户导航覆盖）。
@@ -1025,6 +1046,11 @@ impl CoreState {
     }
 
     fn handle_player_error(&mut self, msg: String) {
+        if !is_fatal_player_error(&msg) {
+            // 运行期音频错误：视频继续静音播放，不拆会话、不保存/刷新/重启。
+            eprintln!("non-fatal player error: {msg}");
+            return;
+        }
         let Some(cur) = self.current.take() else {
             return;
         };
@@ -1396,20 +1422,26 @@ impl CoreState {
     fn handle_feed_result(&mut self, result: Result<Vec<FeedItem>, String>) {
         match result {
             Ok(raw) => {
-                let mut added = 0usize;
+                // 原始新增仍并入 all_items（供切换过滤开关后重建队列），
+                // 但只有过滤后“可播的新增”才算进展，避免全被过滤的页面重置退避后空转抓取。
+                let made_progress = feed_page_made_progress(
+                    &self.all_items,
+                    &raw,
+                    self.settings.filter_commerce,
+                    self.settings.skip_live,
+                );
                 for item in raw {
                     if !self.all_items.iter().any(|x| x.id == item.id) {
                         self.all_items.push(item);
-                        added += 1;
                     }
                 }
-                if added > 0 {
-                    // 有新内容：清空退避与耗尽提示状态。
+                if made_progress {
+                    // 有新可播内容：清空退避与耗尽提示状态。
                     self.feed_empty_streak = 0;
                     self.auto_fetch_retry_at = None;
                     self.exhaustion_notified = false;
                 } else {
-                    // 空页/全是重复页：指数退避后允许再次后台重试，避免空转又不至于永久阻塞。
+                    // 空页/全是重复页/新增全被过滤：指数退避后允许再次后台重试，避免空转又不至于永久阻塞。
                     self.note_feed_stall();
                 }
                 self.rebuild_queue(None);
@@ -1986,6 +2018,16 @@ mod tests {
     }
 
     #[test]
+    fn player_error_classification_audio_is_non_fatal() {
+        assert!(!is_fatal_player_error("audio: WASAPI buffer stalled"));
+        assert!(!is_fatal_player_error("audio: source reader failed"));
+        assert!(is_fatal_player_error("video: decoder failed"));
+        assert!(is_fatal_player_error("video seek: seek failed"));
+        assert!(is_fatal_player_error("open: network failed"));
+        assert!(is_fatal_player_error("播放失败: open failed"));
+    }
+
+    #[test]
     fn background_autoplay_yields_to_pending_play_history() {
         // 无历史点播：自动起播/自动连播允许执行。
         assert!(background_autoplay_allowed(false, None, 3));
@@ -2055,6 +2097,38 @@ mod tests {
             false,
             Some(now + Duration::from_secs(5)),
             now
+        ));
+    }
+
+    #[test]
+    fn feed_page_progress_requires_unfiltered_playable_additions() {
+        let existing = vec![item("v0", false, false)];
+        // 新增全被商单/直播过滤：无进展（不重置退避/耗尽提示）。
+        let filtered = vec![item("c1", false, true), item("l1", true, false)];
+        assert!(!feed_page_made_progress(&existing, &filtered, true, true));
+        // 关闭跳过直播时直播条目虽保留在 all_items，但不可播，仍不算进展。
+        assert!(!feed_page_made_progress(
+            &existing,
+            &[item("l1", true, false)],
+            true,
+            false
+        ));
+        // 全是已有重复条目：无进展。
+        assert!(!feed_page_made_progress(
+            &existing,
+            &[item("v0", false, false)],
+            true,
+            true
+        ));
+        // 存在未过滤的新可播条目：有进展（重置退避）。
+        let fresh = vec![item("c1", false, true), item("v1", false, false)];
+        assert!(feed_page_made_progress(&existing, &fresh, true, true));
+        // 页面内重复的新条目只按去重后判断，仍算有进展。
+        assert!(feed_page_made_progress(
+            &existing,
+            &[item("v2", false, false), item("v2", false, false)],
+            true,
+            true
         ));
     }
 

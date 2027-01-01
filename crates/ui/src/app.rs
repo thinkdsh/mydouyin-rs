@@ -199,7 +199,12 @@ impl MydouyinApp {
             return;
         }
         let image = egui::ColorImage::from_rgba_unmultiplied([w, h], &frame.rgba);
+        let same_size = self.video_size == [w, h];
         match &mut self.tex {
+            Some(tex) if same_size => {
+                // 原地更新已有纹理（全幅子区域更新），避免每帧重建 wgpu 纹理与绑定组。
+                tex.set_partial([0, 0], image, egui::TextureOptions::LINEAR);
+            }
             Some(tex) => tex.set(image, egui::TextureOptions::LINEAR),
             None => {
                 self.tex =

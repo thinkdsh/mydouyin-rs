@@ -438,7 +438,10 @@ unsafe fn convert_surface(
     h: usize,
     format: DXGI_FORMAT,
 ) -> Result<Vec<u8>> {
-    let len = w * h * 4;
+    let len = w
+        .checked_mul(h)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| MediaError::Msg("frame dimensions too large".into()))?;
     let mut out: Vec<u8> = Vec::with_capacity(len);
     let dst_base = out.as_mut_ptr();
     if format == DXGI_FORMAT_B8G8R8A8_UNORM || format == DXGI_FORMAT_R8G8B8A8_UNORM {
@@ -648,5 +651,16 @@ mod tests {
         let buf = [0u8; 16];
         let res = unsafe { convert_surface(buf.as_ptr(), 8, 1, 2, 1, DXGI_FORMAT(0)) };
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn convert_surface_rejects_overflow_dimensions() {
+        let buf = [0u8; 16];
+        // w * h * 4 溢出必须返回错误而不是分配不足后越界写。
+        let res = unsafe { convert_surface(buf.as_ptr(), 8, 1, usize::MAX, 2, DXGI_FORMAT_NV12) };
+        assert!(matches!(res, Err(MediaError::Msg(_))));
+        let res =
+            unsafe { convert_surface(buf.as_ptr(), 8, 1, usize::MAX / 2, 2, DXGI_FORMAT_NV12) };
+        assert!(matches!(res, Err(MediaError::Msg(_))));
     }
 }

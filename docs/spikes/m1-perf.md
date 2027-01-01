@@ -264,4 +264,4 @@ bench: frames=300 dxgi=300 wall_ms=3487.3 avg_frame_ms=11.62 fps=86.0 cpu_one_co
 
 与 Task 1b 的 11 轮（avg 9.04–12.72 ms，总 CPU 3.24–5.30%）一致，未出现退化。
 
-同轮 1 分钟 soak 冒烟（`m1_soak --minutes 1`）与全量检查结果见 `docs/spikes/m1-report.md` 与 `PERFORMANCE.md`；完整 30 分钟 soak 由 controller 后台长跑（`待执行（controller 长跑）`）。
+同轮 1 分钟 soak 冒烟（`m1_soak --minutes 1`）与全量检查结果见 `docs/spikes/m1-report.md` 与 `PERFORMANCE.md`；完整 30 分钟 soak 已由 controller 执行并 **PASS**（`elapsed_s=1800.0 frames=53133 switches=163 errors=0 cpu_total_pct_avg=1.72 working_set_mb_peak=312.5 working_set_mb_end=138.3 result=PASS`，漂移 -21.9MB，详见 `docs/spikes/m1-report.md` §7.1b 与 `PERFORMANCE.md`）。

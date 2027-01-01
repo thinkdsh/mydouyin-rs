@@ -33,6 +33,12 @@ const WARM_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 const PREFETCH_BACKOFF: Duration = Duration::from_secs(5);
 /// 剩余可播条目不超过该值时后台抓取下一页推荐流。
 const LOW_QUEUE_WATERMARK: usize = 2;
+/// 自动补页无新增/失败后的初始退避与上限（指数增长，防止空转刷网络）。
+const FEED_RETRY_BACKOFF_BASE_MS: u64 = 5_000;
+const FEED_RETRY_BACKOFF_MAX_MS: u64 = 30_000;
+/// 队列无可播视频时的固定提示（不含 URL/token）。
+pub const ERR_NO_PLAYABLE: &str = "推荐流暂无可用视频，请稍后重试或刷新推荐流";
+pub const ERR_QUEUE_EXHAUSTED: &str = "队列已播放完毕，暂无更多视频，请稍后重试或刷新推荐流";
 const REFERER: &str = "https://www.douyin.com/";
 const SETTINGS_FILE: &str = "settings.json";
 const HISTORY_FILE: &str = "history.db";
@@ -199,6 +205,86 @@ pub fn retry_action(retried: bool) -> RetryAction {
     }
 }
 
+/// `PlayHistory` 详情结果是否仍对应当前导航代次（未被后续用户导航覆盖）。
+pub fn history_result_is_current(result_gen: u64, nav_gen: u64) -> bool {
+    result_gen == nav_gen
+}
+
+/// 后台自动起播/自动连播闸门：存在未完成的 `PlayHistory` 请求时让位给用户点播。
+/// `queued_history` 表示已排队但尚未发起详情抓取；`inflight_history_gen` 为在飞
+/// `PlayHistory` 详情抓取的导航代次（仅当等于 `nav_gen` 时仍有效）。
+pub fn background_autoplay_allowed(
+    queued_history: bool,
+    inflight_history_gen: Option<u64>,
+    nav_gen: u64,
+) -> bool {
+    !(queued_history || inflight_history_gen.is_some_and(|gen| gen == nav_gen))
+}
+
+/// 队列无片可播的两种情形。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueueExhaustion {
+    /// 没有当前播放且队列里没有可播条目（启动空页 / 全被过滤 / 全直播）。
+    NoPlayable,
+    /// 当前视频已播完、无下一条且开启了自动连播。
+    EndOfQueue,
+}
+
+/// 判断当前是否处于“队列耗尽 / 无片可播”状态。
+/// `has_current` 为是否有当前播放；`has_playable` 在有当前播放时表示是否存在下一条可播，
+/// 无当前播放时表示队列里是否有首条可播。
+pub fn detect_exhaustion(
+    has_current: bool,
+    ended: bool,
+    autoplay_next: bool,
+    has_playable: bool,
+) -> Option<QueueExhaustion> {
+    if !has_current {
+        if has_playable {
+            None
+        } else {
+            Some(QueueExhaustion::NoPlayable)
+        }
+    } else if ended && autoplay_next && !has_playable {
+        Some(QueueExhaustion::EndOfQueue)
+    } else {
+        None
+    }
+}
+
+/// 队列耗尽事件的固定用户提示文案（不含 URL/token）。
+pub fn exhaustion_message(kind: QueueExhaustion) -> &'static str {
+    match kind {
+        QueueExhaustion::NoPlayable => ERR_NO_PLAYABLE,
+        QueueExhaustion::EndOfQueue => ERR_QUEUE_EXHAUSTED,
+    }
+}
+
+/// 自动补页连续无新增/失败时的退避时长：5s 起指数增长并封顶 30s。
+pub fn feed_retry_backoff(streak: u32) -> Duration {
+    let exp = streak.saturating_sub(1).min(8);
+    let ms = FEED_RETRY_BACKOFF_BASE_MS
+        .saturating_mul(1u64 << exp)
+        .min(FEED_RETRY_BACKOFF_MAX_MS);
+    Duration::from_millis(ms)
+}
+
+/// 后台自动补页闸门：无抓取在飞且已过退避截止时间才允许发起。
+pub fn auto_fetch_allowed(
+    fetch_pending: bool,
+    reload_queued: bool,
+    retry_at: Option<Instant>,
+    now: Instant,
+) -> bool {
+    if fetch_pending || reload_queued {
+        return false;
+    }
+    match retry_at {
+        Some(t) => now >= t,
+        None => true,
+    }
+}
+
 fn quality_names(item: &FeedItem) -> Vec<String> {
     let mut seen = HashSet::new();
     item.qualities
@@ -347,7 +433,12 @@ struct CoreState {
     fetch_rx: Option<FeedRx>,
     reload_queued: bool,
     next_refresh_index: u32,
-    auto_fetch_blocked: bool,
+    /// 自动补页连续无新增/失败的次数（指数退避输入）。
+    feed_empty_streak: u32,
+    /// 自动补页退避截止时间；未到点不发起后台抓取（显式 Next/ReloadFeed 不受限）。
+    auto_fetch_retry_at: Option<Instant>,
+    /// 当前“无可播/队列耗尽”是否已上报 Error，避免退避重试期间重复刷屏。
+    exhaustion_notified: bool,
     detail_inflight: Option<DetailKind>,
     detail_rx: Option<DetailRx>,
     /// 待完成的详情刷新重试：`(aweme_id, position_ms)`。
@@ -394,7 +485,9 @@ impl CoreState {
             fetch_rx: None,
             reload_queued: false,
             next_refresh_index: 1,
-            auto_fetch_blocked: false,
+            feed_empty_streak: 0,
+            auto_fetch_retry_at: None,
+            exhaustion_notified: false,
             detail_inflight: None,
             detail_rx: None,
             retry_context: None,
@@ -630,7 +723,9 @@ impl CoreState {
         self.items.clear();
         self.current_index = None;
         self.next_refresh_index = 1;
-        self.auto_fetch_blocked = false;
+        self.feed_empty_streak = 0;
+        self.auto_fetch_retry_at = None;
+        self.exhaustion_notified = false;
         self.prefetch_retry_after = None;
         if self.fetch_pending {
             self.reload_queued = true;
@@ -709,6 +804,23 @@ impl CoreState {
     }
 
     // --- 队列 / 选片 ---------------------------------------------------------
+
+    fn inflight_history_gen(&self) -> Option<u64> {
+        match self.detail_inflight {
+            Some(DetailKind::PlayHistory { gen }) => Some(gen),
+            _ => None,
+        }
+    }
+
+    /// 是否存在尚未完成的 `PlayHistory` 用户点播请求（已排队或在飞且代次有效）。
+    /// 后台自动起播/自动连播必须让位，避免递增 `nav_gen` 丢弃历史详情结果。
+    fn history_request_pending(&self) -> bool {
+        !background_autoplay_allowed(
+            self.queued_history.is_some(),
+            self.inflight_history_gen(),
+            self.nav_gen,
+        )
+    }
 
     fn start_ms_for(&self, item: &FeedItem) -> i64 {
         let entry = self.history.get(&item.id).ok().flatten();
@@ -862,6 +974,7 @@ impl CoreState {
                 }
                 self.playing = true;
                 self.ended = false;
+                self.exhaustion_notified = false;
                 self.pending_switch = switch_cmd_at;
                 self.emit_playback_state();
             }
@@ -994,6 +1107,7 @@ impl CoreState {
         self.current_index = Some(idx);
         self.playing = true;
         self.ended = false;
+        self.exhaustion_notified = false;
         self.pending_switch = None;
         self.retry_context = None;
         let _ = self.evt_tx.send(started);
@@ -1146,16 +1260,73 @@ impl CoreState {
         self.ended = true;
         self.playing = false;
         self.emit_playback_state();
-        if self.settings.autoplay_next {
+        if self.settings.autoplay_next && !self.history_request_pending() {
             if let Some(idx) = self.next_index(1) {
                 self.switch_to_index(idx, Instant::now(), true, true);
             } else {
                 self.pending_advance = Some(1);
-                if !self.fetch_pending && !self.reload_queued && !self.auto_fetch_blocked {
-                    self.start_feed_fetch();
+                if !self.request_auto_feed() {
+                    // 退避等待中或无在飞抓取：立即上报队列耗尽，避免静默停在 ended。
+                    self.check_exhausted();
                 }
             }
         }
+    }
+
+    /// 后台自动补页：满足闸门时发起抓取并返回 `true`（含已有抓取在飞或排队重抓）；
+    /// 处于退避等待期返回 `false`。
+    fn request_auto_feed(&mut self) -> bool {
+        if self.fetch_pending || self.reload_queued {
+            return true;
+        }
+        if !auto_fetch_allowed(
+            self.fetch_pending,
+            self.reload_queued,
+            self.auto_fetch_retry_at,
+            Instant::now(),
+        ) {
+            return false;
+        }
+        self.auto_fetch_retry_at = None;
+        self.start_feed_fetch();
+        self.fetch_pending
+    }
+
+    fn note_feed_stall(&mut self) {
+        self.feed_empty_streak = self.feed_empty_streak.saturating_add(1);
+        self.auto_fetch_retry_at =
+            Some(Instant::now() + feed_retry_backoff(self.feed_empty_streak));
+    }
+
+    /// 队列无片可播时发送一次固定文案的 `CoreEvent::Error`（同一耗尽周期不重复刷屏）。
+    fn check_exhausted(&mut self) {
+        if self.history_request_pending()
+            || self.retry_context.is_some()
+            || self.detail_inflight.is_some()
+        {
+            return;
+        }
+        let has_current = self.current.is_some();
+        let has_playable = if has_current {
+            self.next_index(1).is_some()
+        } else {
+            self.first_playable_index().is_some()
+        };
+        let Some(kind) = detect_exhaustion(
+            has_current,
+            self.ended,
+            self.settings.autoplay_next,
+            has_playable,
+        ) else {
+            return;
+        };
+        if self.exhaustion_notified {
+            return;
+        }
+        self.exhaustion_notified = true;
+        let _ = self
+            .evt_tx
+            .send(CoreEvent::Error(exhaustion_message(kind).to_string()));
     }
 
     // --- 推荐流抓取 ---------------------------------------------------------
@@ -1185,7 +1356,7 @@ impl CoreState {
                 self.fetch_rx = Some(rx);
             }
             Err(e) => {
-                self.auto_fetch_blocked = true;
+                self.note_feed_stall();
                 let _ = self
                     .evt_tx
                     .send(CoreEvent::Error(format!("抓取线程启动失败: {e}")));
@@ -1232,13 +1403,20 @@ impl CoreState {
                         added += 1;
                     }
                 }
-                // 空页/全是重复页时暂停自动补页，避免 refresh_index 空转。
-                self.auto_fetch_blocked = added == 0;
+                if added > 0 {
+                    // 有新内容：清空退避与耗尽提示状态。
+                    self.feed_empty_streak = 0;
+                    self.auto_fetch_retry_at = None;
+                    self.exhaustion_notified = false;
+                } else {
+                    // 空页/全是重复页：指数退避后允许再次后台重试，避免空转又不至于永久阻塞。
+                    self.note_feed_stall();
+                }
                 self.rebuild_queue(None);
                 self.after_queue_change();
             }
             Err(e) => {
-                self.auto_fetch_blocked = true;
+                self.note_feed_stall();
                 let _ = self
                     .evt_tx
                     .send(CoreEvent::Error(format!("推荐流加载失败: {e}")));
@@ -1247,32 +1425,42 @@ impl CoreState {
     }
 
     fn after_queue_change(&mut self) {
-        if let Some(dir) = self.pending_advance.take() {
+        if let Some(dir) = self.pending_advance {
             if let Some(idx) = self.next_index(dir) {
+                self.pending_advance = None;
                 self.switch_to_index(idx, Instant::now(), true, true);
                 return;
             }
         }
-        if self.current.is_none() && self.current_index.is_none() && self.retry_context.is_none() {
+        if self.current.is_none()
+            && self.current_index.is_none()
+            && self.retry_context.is_none()
+            && !self.history_request_pending()
+        {
             if let Some(idx) = self.first_playable_index() {
                 self.switch_to_index(idx, Instant::now(), false, false);
                 return;
             }
         }
-        if self.ended && self.settings.autoplay_next && self.current.is_some() {
+        if self.ended
+            && self.settings.autoplay_next
+            && self.current.is_some()
+            && !self.history_request_pending()
+        {
             if let Some(idx) = self.next_index(1) {
                 self.switch_to_index(idx, Instant::now(), true, true);
+                return;
             }
         }
+        // 启动空页 / 队尾补页仍无新增且无可播条目：明确上报 Error，不静默停住。
+        self.check_exhausted();
     }
 
     fn maybe_fetch_more(&mut self) {
-        if self.fetch_pending || self.reload_queued || self.auto_fetch_blocked {
+        if self.remaining_playable() > LOW_QUEUE_WATERMARK {
             return;
         }
-        if self.remaining_playable() <= LOW_QUEUE_WATERMARK {
-            self.start_feed_fetch();
-        }
+        self.request_auto_feed();
     }
 
     // --- 预热（预取） -------------------------------------------------------
@@ -1510,7 +1698,7 @@ impl CoreState {
                 }
             }
             Some(DetailKind::PlayHistory { gen }) => {
-                if gen != self.nav_gen {
+                if !history_result_is_current(gen, self.nav_gen) {
                     return;
                 }
                 match result {
@@ -1544,7 +1732,9 @@ impl CoreState {
                     self.emit_playback_state();
                 }
             }
-            Some(DetailKind::PlayHistory { gen }) if gen == self.nav_gen => {
+            Some(DetailKind::PlayHistory { gen })
+                if history_result_is_current(gen, self.nav_gen) =>
+            {
                 let _ = self.evt_tx.send(CoreEvent::Error(
                     "加载视频详情失败: 工作线程异常退出".to_string(),
                 ));
@@ -1793,6 +1983,79 @@ mod tests {
     fn retry_action_only_retries_once() {
         assert_eq!(retry_action(false), RetryAction::RefreshDetail);
         assert_eq!(retry_action(true), RetryAction::Fail);
+    }
+
+    #[test]
+    fn background_autoplay_yields_to_pending_play_history() {
+        // 无历史点播：自动起播/自动连播允许执行。
+        assert!(background_autoplay_allowed(false, None, 3));
+        // 已排队但尚未发起详情抓取的 PlayHistory：后台自动起播必须让位。
+        assert!(!background_autoplay_allowed(true, None, 3));
+        // 在飞 PlayHistory 详情结果代次匹配当前导航：后台自动推进必须让位。
+        assert!(!background_autoplay_allowed(false, Some(3), 3));
+        // 在飞结果已被后续用户导航覆盖（代次过期）：不再阻塞自动起播。
+        assert!(background_autoplay_allowed(false, Some(2), 3));
+        // 详情结果代次校验：仅匹配当前导航代次的结果才会被应用。
+        assert!(history_result_is_current(3, 3));
+        assert!(!history_result_is_current(2, 3));
+    }
+
+    #[test]
+    fn detect_exhaustion_reports_startup_empty_and_end_of_queue() {
+        // 启动空页 / 队列全是直播或被过滤：无当前播放且无可播条目。
+        assert_eq!(
+            detect_exhaustion(false, false, true, false),
+            Some(QueueExhaustion::NoPlayable)
+        );
+        assert_eq!(
+            detect_exhaustion(false, false, false, false),
+            Some(QueueExhaustion::NoPlayable)
+        );
+        // 启动时有可播条目：正常起播，不报耗尽。
+        assert_eq!(detect_exhaustion(false, false, true, true), None);
+        // 播完且无下一条且开启自动连播：队列耗尽。
+        assert_eq!(
+            detect_exhaustion(true, true, true, false),
+            Some(QueueExhaustion::EndOfQueue)
+        );
+        // 关闭自动连播时播完属正常停止，不报错。
+        assert_eq!(detect_exhaustion(true, true, false, false), None);
+        // 正在播放，或 ended 但仍有下一条：不报错。
+        assert_eq!(detect_exhaustion(true, false, true, false), None);
+        assert_eq!(detect_exhaustion(true, true, true, true), None);
+        // 固定提示文案且不含 URL/token。
+        assert_eq!(
+            exhaustion_message(QueueExhaustion::NoPlayable),
+            ERR_NO_PLAYABLE
+        );
+        assert_eq!(
+            exhaustion_message(QueueExhaustion::EndOfQueue),
+            ERR_QUEUE_EXHAUSTED
+        );
+        assert!(!ERR_NO_PLAYABLE.contains("http"));
+        assert!(!ERR_QUEUE_EXHAUSTED.contains("http"));
+    }
+
+    #[test]
+    fn feed_retry_backoff_grows_and_caps() {
+        assert_eq!(feed_retry_backoff(0), Duration::from_secs(5));
+        assert_eq!(feed_retry_backoff(1), Duration::from_secs(5));
+        assert_eq!(feed_retry_backoff(2), Duration::from_secs(10));
+        assert_eq!(feed_retry_backoff(3), Duration::from_secs(20));
+        assert_eq!(feed_retry_backoff(4), Duration::from_secs(30));
+        assert_eq!(feed_retry_backoff(u32::MAX), Duration::from_secs(30));
+
+        let now = Instant::now();
+        assert!(auto_fetch_allowed(false, false, None, now));
+        assert!(!auto_fetch_allowed(true, false, None, now));
+        assert!(!auto_fetch_allowed(false, true, None, now));
+        assert!(auto_fetch_allowed(false, false, Some(now), now));
+        assert!(!auto_fetch_allowed(
+            false,
+            false,
+            Some(now + Duration::from_secs(5)),
+            now
+        ));
     }
 
     #[test]

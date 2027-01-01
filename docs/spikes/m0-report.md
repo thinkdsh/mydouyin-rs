@@ -4,7 +4,7 @@
 - 环境：Windows 10/11 x64（MSVC），`rustc 1.101.0 (4fe83d837 2026-12-22)` / `cargo 1.101.0 (6b5fa4792 2026-12-16)`；真实网络直连
 - 范围：M0 基础设施（`a_bogus` 对拍、匿名推荐流读取、Media Foundation 硬解 1080p + WASAPI 音频、WebView2 登录与 DPAPI 存储、Ed25519 更新清单验签原型）
 - 证据来源：本文件中的“本轮复跑”为集成收口时真实执行并记录的输出；其余引用 Task 1/3/4/5 报告及 `docs/spikes/http-profile.md` 的原始记录。所有日志均不含 Cookie / session / token 值。
-- 需人工确认项统一标记为 **待人工确认**，未伪造任何输出。
+- 需人工确认的两项最初统一标记为 **待人工确认**，未伪造任何输出；2027-01-01 已由用户在本机桌面实测完成并记录（第 2.3、3.3 节）。
 
 ## 0. 本地收口检查（与 CI 等价）
 
@@ -95,9 +95,9 @@ screenshot saved: C:/Users/wfg/AppData/Local/Temp/md_1080_shot.png (960x540, mea
 
 已人工查看该 PNG：egui 窗口内渲染出视频画面（“《我不难过》完整版 李荣浩” 标题画面），顶栏显示 `frames: shown 11 / decoded 11 | 1920x1080 NV12 | Intel(R) Iris(R) Xe Graphics` 与 `playing`。
 
-### 2.3 窗口播放人工确认（**待人工确认**）
+### 2.3 窗口播放人工确认（**已人工确认**，2027-01-01）
 
-机器侧只能证明解码、DXGI 回读、egui 渲染、WASAPI 输出初始化与 PCM 持续写入无错误；以下两项需人工执行确认，未标记为通过：
+机器侧只能证明解码、DXGI 回读、egui 渲染、WASAPI 输出初始化与 PCM 持续写入无错误；以下项已由用户在本机桌面实测确认：
 
 ```bash
 export PATH="$HOME/.cargo/bin:$PATH"
@@ -106,9 +106,16 @@ url=$(cargo run -q -p mydouyin-api --example feed_probe -- --profile rustls-h2 -
 cargo run -p mydouyin-media --example mf_egui_spike -- --douyin-url "$url"
 ```
 
-- 待人工确认：**能看到画面**（窗口持续播放、egui 面板 `frames: shown ... / decoded ...` 更新）。
-- 待人工确认：**能听到声音**（扬声器有可闻声音；机器侧仅证明 `audio: pcm 48000Hz 2ch 16bit -> WASAPI shared` 且音频线程无 `audio stopped` 错误）。
-- 待人工确认：点击关闭按钮后进程正常退出。
+- 已确认：**能看到画面**（窗口持续播放、egui 面板 `frames: shown ... / decoded ...` 更新）——用户实测反馈“有画面”。
+- 已确认：**能听到声音**（扬声器有可闻声音；机器侧本轮日志同时输出 `audio: pcm 48000Hz 2ch 16bit -> WASAPI shared` 且无 `audio stopped` 错误）——用户实测反馈“有声音”。
+- 已确认：点击关闭按钮后进程正常退出（本轮日志 `EXIT=0`）。
+
+本轮实测命令与日志（用户扫码/收听确认）：
+```
+audio thread started
+audio: pcm 48000Hz 2ch 16bit -> WASAPI shared
+EXIT=0
+```
 
 ## 3. 扫码登录与 Cookie 保存（R3）
 
@@ -141,9 +148,9 @@ cargo run -q -p mydouyin-core --example login_probe -- --config-dir "$dir" --che
 error: read cookies.json: io: 系统找不到指定的文件。 (os error 2)
 ```
 
-### 3.3 真实扫码登录、DPAPI 保存与重启读回（**待人工确认**）
+### 3.3 真实扫码登录、DPAPI 保存与重启读回（**已人工确认**，2027-01-01）
 
-以下步骤需要手机扫码与观察可见窗口，未由自动化执行，均标记为 **待人工确认**，不将其记为通过：
+以下步骤已由用户在本机桌面配合手机抖音扫码完成实测：
 
 ```bash
 export PATH="$HOME/.cargo/bin:$PATH"
@@ -152,21 +159,22 @@ dir="$TEMP/mydouyin-m0-login"; mkdir -p "$dir"
 
 # 1) 弹出可见登录窗（800x900，标题 "mydouyin-rs 登录"），手机扫码确认登录
 cargo run -p mydouyin-core --example login_probe -- --config-dir "$dir"
-# 待人工确认预期输出：uid=<非空> nickname=<非空> cookie_names=[...] sessionid_len=<非空>，exit=0；
-#   不打印任何 Cookie/session 值；目录内生成 DPAPI 加密的 cookies.json 与 accounts.json。
+# 实测输出（exit=0）：uid=<非空> nickname=<非空> cookie_names=[...] sessionid_len=32；
+#   仅打印 Cookie 名称与 sessionid 长度，未打印任何 Cookie/session 值；
+#   目录内生成 DPAPI 加密的 cookies.json 与 accounts.json。
 
 # 2) 重启后 DPAPI 读回校验
 cargo run -p mydouyin-core --example login_probe -- --config-dir "$dir" --check
-# 待人工确认预期输出：ok uid=<同上> cookies=<N> sessionid_len=<非空>
+# 实测输出（exit=0）：ok uid=<同上> cookies=58 sessionid_len=32
 
 # 3) 明文泄漏检查（针对本项目写入的 DPAPI 文件）
 grep -a sessionid "$dir/cookies.json"; echo "exit=$?"
-# 待人工确认预期：无匹配（exit=1）
+# 实测结果：cookies.json 与 accounts.json 均 0 匹配（exit=1）
 
 # 4) 可选：关闭登录窗应立即以 error: login failed: window closed 退出；不扫码 180s 超时输出 error: login failed: timeout
 ```
 
-说明：`cookies.json`/`accounts.json` 由 `secure::write_private` 经 DPAPI（`CryptProtectData`）加密写入，密文不应含 `sessionid` 明文；`grep -a` 结果待人工执行后记录。不要把 `$dir/webview2/` 运行时目录（Chromium 自有 SQLite Cookie 库）误判为本项目明文落盘。
+说明：`cookies.json`/`accounts.json` 由 `secure::write_private` 经 DPAPI（`CryptProtectData`）加密写入，实测密文不含 `sessionid` 明文（`grep -a` 0 匹配）。不要把 `$dir/webview2/` 运行时目录（Chromium 自有 SQLite Cookie 库）误判为本项目明文落盘。
 
 ## 4. 伪造更新清单被拒绝（R4）
 
@@ -232,14 +240,14 @@ test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; fini
 4. **签名页仅验证就绪**：`--sign-page` 只验证隐藏签名页中 `bdms`/`_SdkGlueInit`/`byted_acrawler` 脚本就绪（`bdms_ready=true glue_ready=true`），尚未实现任何写操作（点赞/收藏/关注/评论）的签名调用与闸门（FR-INT-02/03，转 M1）。
 5. **未进入 M0 的功能**：商业推广过滤开关（FR-FEED-02 后半）、多清晰度/智能档选择（FR-PLAY-02）、预取（FR-PLAY-05）、写操作签名页封装与交互。
 6. **其他原型级限制**（非 M0 出口阻塞项）：代理路由表不回收；登录窗口不支持缩放重排；登录窗口与隐藏探针共享进程级静态窗口状态、不支持并发多 WebView；`keygen` 输出开发私钥到 stdout（仅限本地演示）。
-7. **待人工确认项**：真实扫码登录 + 重启 `--check` + `cookies.json` 明文 `grep`（第 3.3 节）；可闻声音与交互式窗口播放/关闭（第 2.3 节）。
+7. **人工确认项已完成**：真实扫码登录 + 重启 `--check` + `cookies.json` 明文 `grep`（第 3.3 节，2027-01-01）；可闻声音与交互式窗口播放/关闭（第 2.3 节，2027-01-01）。
 
 ## 6. M0 出口对照
 
 | PRD §8 M0 出口标准 | 状态 | 证据 |
 | --- | --- | --- |
 | 能匿名刷出推荐流 | 已验证 | 第 1 节（本轮复跑 `http=200 items=2 exit=0`）+ `docs/spikes/http-profile.md` 三档矩阵 |
-| 能播放一条视频 1080p 硬解 | 机器可验证项已验证；可闻声音/交互窗口待人工确认 | 第 2 节（`1920x1080`、`120 from DXGI surfaces`、`hardware_surface=true`、`--shot` 截图）；第 2.3 节待人工确认 |
-| 能扫码登录并保存 Cookie | 签名页探针已验证；真实扫码登录/DPAPI 读回待人工确认 | 第 3.1/3.2 节实跑；第 3.3 节待人工确认 |
+| 能播放一条视频 1080p 硬解 | 已验证（含人工确认） | 第 2 节（`1920x1080`、`120 from DXGI surfaces`、`hardware_surface=true`、`--shot` 截图）；第 2.3 节实测确认画面/声音/正常退出 |
+| 能扫码登录并保存 Cookie | 已验证（含人工确认） | 第 3.1/3.2 节实跑；第 3.3 节实测扫码登录成功、`--check` 读回 ok、密文无 `sessionid` 明文 |
 | 伪造更新清单能被拒绝 | 已验证 | 第 4 节（真实载荷/签名字节篡改与错钥均 `manifest signature rejected`、exit=1；6 个单元测试通过） |
-| 约束：不引入 FFmpeg/Node/Electron；写操作不直连；DPAPI 加密无明文；代理仅 127.0.0.1；日志不泄露 Cookie；CI 全量验证 | 满足（DPAPI 无明文依赖第 3.3 节人工复跑确认） | `.github/workflows/ci.yml`、第 0 节本地收口检查、Task 1–5 报告 |
+| 约束：不引入 FFmpeg/Node/Electron；写操作不直连；DPAPI 加密无明文；代理仅 127.0.0.1；日志不泄露 Cookie；CI 全量验证 | 满足 | `.github/workflows/ci.yml`、第 0 节本地收口检查、第 3.3 节密文明文核验（0 匹配） |

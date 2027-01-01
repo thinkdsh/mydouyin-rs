@@ -1,0 +1,771 @@
+//! 隐藏签名页宿主：专用 STA 线程 + 异步 JS 桥，实现 `mydouyin_api::web::WebPage`。
+//!
+//! - 线程内按需创建 0x0 隐藏窗口与不可见 WebView2（同一 `user_data_dir` 共享环境），
+//!   注入官方签名脚本页（`READ_SIGN_PAGE_HTML`）并等待完整就绪条件稳定 500ms；
+//! - 闲置 10 秒自动销毁宿主与窗口，下一条命令到来时重建；
+//! - `execute_script` 不会等待 Promise，因此异步 JS 通过 `window.__mdEval` 标记轮询桥接；
+//! - 可见验证窗（`open_verify_page`）在同一 STA 线程上使用共享环境创建第二个控制器，
+//!   关闭/超时后销毁，不影响已存在的隐藏签名页宿主。
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use mydouyin_api::web::{WebPage, WebPageError};
+use serde::Deserialize;
+use windows::Win32::Foundation::HWND;
+
+use crate::controller::{self, WebError, WebHost};
+use crate::sign_page::{parse_inner_json, PAGE_STATE_JS, READ_SIGN_PAGE_HTML};
+
+const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+const READY_TIMEOUT: Duration = Duration::from_secs(10);
+const FALLBACK_AFTER: Duration = Duration::from_secs(6);
+const MAX_VERIFY_TIMEOUT: Duration = Duration::from_secs(180);
+const POLL_INTERVAL: Duration = Duration::from_millis(100);
+const TICK: Duration = Duration::from_millis(20);
+const CLOSE_WAIT: Duration = Duration::from_secs(5);
+
+/// 签名页完整就绪条件（与参考实现 `waitForSigningJS` 一致）：页面完成、bdms/DTraitSDK
+/// 存在且 ucSecureConsumerSDK 就绪（存在时），并稳定 500ms。
+const SIGN_PAGE_READY_JS: &str = r#"(() => {
+  const sdk = window.ucSecureConsumerSDK;
+  const st = sdk && typeof sdk.getStatus === 'function' && sdk.getStatus();
+  const ok = document.readyState === 'complete' && !!window.bdms && !!window.DTraitSDK &&
+             (!st || st.state === 'ready');
+  if (ok) {
+    if (!window.__mdSigningSince) window.__mdSigningSince = Date.now();
+    return JSON.stringify({ ready: Date.now() - window.__mdSigningSince >= 500, lightweight: false });
+  }
+  window.__mdSigningSince = 0;
+  const lightweight = !!window.__mdSignPage && !window.DTraitSDK;
+  return JSON.stringify({ ready: false, lightweight });
+})()"#;
+
+/// 页面读取 JS（移植参考实现 `pageFetch` 的等待与验证码 DOM 轮询）。
+/// 占位符 `__URL__` 由 Rust 侧替换为 JSON 字符串字面量。
+const PAGE_GET_JS: &str = r##"const url = __URL__;
+for (const start = Date.now(); document.readyState !== "complete" || !window.bdms;) {
+  if (Date.now() - start >= 8000) throw new Error("抖音网页还没准备好，请稍后重试");
+  await new Promise(resolve => setTimeout(resolve, 100));
+}
+const capEl = document.getElementById("captcha_container");
+const capBefore = capEl ? capEl.childElementCount : 0;
+const bodyBefore = document.body ? document.body.childElementCount : 0;
+const hasCaptcha = () => {
+  if (capEl && capEl.childElementCount > capBefore) return "capEl";
+  if (window.__mdSignPage && document.body && document.body.childElementCount > bodyBefore) {
+    for (let i = bodyBefore; i < document.body.children.length; i++) {
+      const tag = document.body.children[i].tagName;
+      if (tag !== "SCRIPT" && tag !== "STYLE" && tag !== "LINK") return "signBody";
+    }
+  }
+  const m = document.querySelector(".captcha_verify_container, .vc-captcha-verify-container, #secsdk-captcha-drag-wrapper, iframe[src*='/verifycenter/captcha/'], #vc_captcha_wrapper");
+  if (m) return "sel";
+  if ([...document.querySelectorAll("#uc-second-verify *, .second-verify-mask, [class*='second_verify_mask'], [class*='face_auth_mask'], .vc-second-valid-container, .vc-second-valid-mask")].some(el => {
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility === "visible";
+  })) return "secondVerify";
+  return "";
+};
+return await new Promise((resolve, reject) => {
+  let done = false;
+  const finish = (v) => {
+    if (done) return;
+    done = true;
+    clearInterval(iv);
+    clearTimeout(to);
+    resolve(v);
+  };
+  const iv = setInterval(() => {
+    const reason = hasCaptcha();
+    if (reason) finish({ http: 200, text: "", verify: true, verifyHeader: "", why: "captcha:" + reason });
+  }, 200);
+  const to = setTimeout(() => finish({ http: 200, text: "", verify: true, verifyHeader: "", why: "timeout" }), 10000);
+  fetch(url, { method: "GET", credentials: "include" }).then(async (r) => {
+    const text = await r.text();
+    finish({ http: r.status, text, verify: false, verifyHeader: r.headers.get("x-vc-bdturing-parameters") || "" });
+  }).catch((e) => {
+    if (!done) {
+      done = true;
+      clearInterval(iv);
+      clearTimeout(to);
+      reject(e);
+    }
+  });
+});"##;
+
+/// 自增的异步求值标记 ID。
+static NEXT_EVAL_ID: AtomicU64 = AtomicU64::new(1);
+
+enum Cmd {
+    Eval {
+        js: String,
+        timeout: Duration,
+        reply: Sender<Result<String, WebPageError>>,
+    },
+    Prepare {
+        reply: Sender<Result<(), WebPageError>>,
+    },
+    PageGet {
+        path_and_query: String,
+        timeout: Duration,
+        reply: Sender<Result<Vec<u8>, WebPageError>>,
+    },
+    OpenVerify {
+        url: Option<String>,
+        timeout: Duration,
+        reply: Sender<Result<(), WebPageError>>,
+    },
+    Cookies {
+        reply: Sender<Result<Vec<(String, String)>, WebPageError>>,
+    },
+    WriteCookies {
+        cookies: Vec<(String, String)>,
+        reply: Sender<Result<(), WebPageError>>,
+    },
+    Close {
+        reply: Sender<()>,
+    },
+}
+
+/// 每账号一个的写签名页宿主（线程安全，命令在专用 STA 线程串行执行）。
+pub struct WritePageHost {
+    cmd_tx: Mutex<Option<Sender<Cmd>>>,
+    join: Mutex<Option<JoinHandle<()>>>,
+    user_data_dir: PathBuf,
+}
+
+impl WritePageHost {
+    /// 启动专用 STA 线程；线程内按需创建隐藏 0x0 窗口 + 不可见 WebView2（同一
+    /// `user_data_dir` 共享环境），闲置 10s 销毁，下一条命令重建。
+    pub fn start(user_data_dir: PathBuf) -> Result<Arc<Self>, WebError> {
+        let (tx, rx) = mpsc::channel::<Cmd>();
+        let dir = user_data_dir.clone();
+        let join = thread::Builder::new()
+            .name("mydouyin-write-page".to_string())
+            .spawn(move || run_loop(rx, dir))?;
+        Ok(Arc::new(Self {
+            cmd_tx: Mutex::new(Some(tx)),
+            join: Mutex::new(Some(join)),
+            user_data_dir,
+        }))
+    }
+
+    /// 该宿主使用的 WebView2 user data 目录。
+    pub fn user_data_dir(&self) -> &Path {
+        &self.user_data_dir
+    }
+
+    fn send(&self, cmd: Cmd) -> Result<(), WebPageError> {
+        let guard = self.cmd_tx.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.as_ref() {
+            Some(tx) => tx.send(cmd).map_err(|_| WebPageError::Closed),
+            None => Err(WebPageError::Closed),
+        }
+    }
+
+    fn request<T>(
+        &self,
+        build: impl FnOnce(Sender<Result<T, WebPageError>>) -> Cmd,
+    ) -> Result<T, WebPageError> {
+        let (reply, rx) = mpsc::channel();
+        self.send(build(reply))?;
+        rx.recv().map_err(|_| WebPageError::Closed)?
+    }
+
+    /// 发送 Close 并等待 STA 线程清理退出（有界等待，超时则分离线程，不阻塞调用方）。
+    pub fn close(&self) {
+        let tx = self.cmd_tx.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(tx) = tx {
+            let (reply, rx) = mpsc::channel();
+            if tx.send(Cmd::Close { reply }).is_ok() {
+                let _ = rx.recv_timeout(CLOSE_WAIT);
+            }
+        }
+        let handle = self.join.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(handle) = handle {
+            let deadline = Instant::now() + CLOSE_WAIT;
+            while !handle.is_finished() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            if handle.is_finished() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+impl Drop for WritePageHost {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+impl WebPage for WritePageHost {
+    fn eval_js(&self, js: &str, timeout: Duration) -> Result<String, WebPageError> {
+        self.request(|reply| Cmd::Eval {
+            js: js.to_string(),
+            timeout,
+            reply,
+        })
+    }
+
+    fn prepare_write(&self) -> Result<(), WebPageError> {
+        self.request(|reply| Cmd::Prepare { reply })
+    }
+
+    fn page_get(&self, path_and_query: &str, timeout: Duration) -> Result<Vec<u8>, WebPageError> {
+        self.request(|reply| Cmd::PageGet {
+            path_and_query: path_and_query.to_string(),
+            timeout,
+            reply,
+        })
+    }
+
+    fn open_verify_page(&self, url: Option<&str>, timeout: Duration) -> Result<(), WebPageError> {
+        let url = url.map(str::to_string);
+        self.request(|reply| Cmd::OpenVerify {
+            url,
+            timeout,
+            reply,
+        })
+    }
+
+    fn cookies(&self) -> Result<Vec<(String, String)>, WebPageError> {
+        self.request(|reply| Cmd::Cookies { reply })
+    }
+
+    fn write_cookies(&self, cookies: &[(String, String)]) -> Result<(), WebPageError> {
+        let cookies = cookies.to_vec();
+        self.request(|reply| Cmd::WriteCookies { cookies, reply })
+    }
+
+    fn close(&self) {
+        WritePageHost::close(self);
+    }
+}
+
+fn run_loop(rx: mpsc::Receiver<Cmd>, user_data_dir: PathBuf) {
+    let mut state = HostState::new(user_data_dir);
+    loop {
+        match rx.recv_timeout(IDLE_TIMEOUT) {
+            Ok(cmd) => {
+                if !handle_cmd(&mut state, cmd) {
+                    break;
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                // 闲置销毁（隐藏窗口 + WebView2），线程继续等待下一条命令并重建。
+                state.shutdown();
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                state.shutdown();
+                break;
+            }
+        }
+    }
+}
+
+fn handle_cmd(state: &mut HostState, cmd: Cmd) -> bool {
+    match cmd {
+        Cmd::Close { reply } => {
+            state.shutdown();
+            let _ = reply.send(());
+            return false;
+        }
+        Cmd::Prepare { reply } => {
+            let res = state.ensure_ready();
+            let _ = reply.send(res);
+        }
+        Cmd::Eval { js, timeout, reply } => {
+            let res = match state.ensure_ready() {
+                Ok(()) => state.eval(&js, timeout),
+                Err(e) => Err(e),
+            };
+            let _ = reply.send(res);
+        }
+        Cmd::PageGet {
+            path_and_query,
+            timeout,
+            reply,
+        } => {
+            let res = state.page_get(&path_and_query, timeout);
+            let _ = reply.send(res);
+        }
+        Cmd::OpenVerify {
+            url,
+            timeout,
+            reply,
+        } => {
+            let res = state.open_verify(url.as_deref(), timeout);
+            let _ = reply.send(res);
+        }
+        Cmd::Cookies { reply } => {
+            let res = state.cookies_impl();
+            let _ = reply.send(res);
+        }
+        Cmd::WriteCookies { cookies, reply } => {
+            let res = state.write_cookies_impl(&cookies);
+            let _ = reply.send(res);
+        }
+    }
+    true
+}
+
+struct HostState {
+    user_data_dir: PathBuf,
+    host: Option<WebHost>,
+    window: Option<HWND>,
+    /// 当前宿主是否已满足签名页完整就绪条件。
+    ready: bool,
+}
+
+impl HostState {
+    fn new(user_data_dir: PathBuf) -> Self {
+        Self {
+            user_data_dir,
+            host: None,
+            window: None,
+            ready: false,
+        }
+    }
+
+    fn shutdown(&mut self) {
+        if let Some(host) = self.host.take() {
+            host.close();
+        }
+        if let Some(hwnd) = self.window.take() {
+            controller::destroy_window(hwnd);
+        }
+        self.ready = false;
+    }
+
+    /// 仅创建隐藏窗口与 WebView2（不等待签名页就绪），供 Cookie 读写使用。
+    fn ensure_webview(&mut self) -> Result<(), WebPageError> {
+        if self.host.is_some() {
+            return Ok(());
+        }
+        controller::set_dpi_awareness();
+        let hwnd = controller::create_window("mydouyin-rs sign", 0, 0)
+            .map_err(|e| WebPageError::Unavailable(format!("创建签名页窗口失败：{e}")))?;
+        let host = match WebHost::create(hwnd, &self.user_data_dir, false) {
+            Ok(host) => host,
+            Err(e) => {
+                controller::destroy_window(hwnd);
+                return Err(WebPageError::Unavailable(format!(
+                    "创建签名页 WebView2 失败：{e}"
+                )));
+            }
+        };
+        self.host = Some(host);
+        self.window = Some(hwnd);
+        self.ready = false;
+        Ok(())
+    }
+
+    /// 确保宿主已创建且签名页完整就绪（已就绪直接 Ok；否则重建/回退）。
+    fn ensure_ready(&mut self) -> Result<(), WebPageError> {
+        if let (Some(host), Some(hwnd)) = (self.host.as_ref(), self.window) {
+            if self.ready && check_ready(host, hwnd) {
+                return Ok(());
+            }
+            // 已在运行但不再就绪：销毁后重建（含 6s 回退）。
+            self.shutdown();
+        }
+        self.ensure_host()
+    }
+
+    fn ensure_host(&mut self) -> Result<(), WebPageError> {
+        if self.host.is_some() && self.ready {
+            return Ok(());
+        }
+        self.shutdown();
+        controller::set_dpi_awareness();
+        let hwnd = controller::create_window("mydouyin-rs sign", 0, 0)
+            .map_err(|e| WebPageError::Unavailable(format!("创建签名页窗口失败：{e}")))?;
+        let host = match WebHost::create(hwnd, &self.user_data_dir, false) {
+            Ok(host) => host,
+            Err(e) => {
+                controller::destroy_window(hwnd);
+                return Err(WebPageError::Unavailable(format!(
+                    "创建签名页 WebView2 失败：{e}"
+                )));
+            }
+        };
+        self.host = Some(host);
+        self.window = Some(hwnd);
+        self.ready = false;
+        match self.wait_sign_page_ready() {
+            Ok(()) => {
+                self.ready = true;
+                Ok(())
+            }
+            Err(e) => {
+                self.shutdown();
+                Err(e)
+            }
+        }
+    }
+
+    /// 导航到 douyin.com 源并注入签名页 HTML；若 6s 仍未就绪则回退到完整
+    /// `/user/self` 页面；总超时 10s。
+    ///
+    /// 实测（2027-01-01）：轻量 `READ_SIGN_PAGE_HTML` 只有 bdms、没有 DTraitSDK
+    /// （参考 Go `signpage.go` 亦说明写操作需完整 douyinHome）。因此当轮询发现当前是
+    /// 轻量签名页（`window.__mdSignPage`）且缺少 DTraitSDK 时提前回退完整页，把 10s
+    /// 预算留给完整页加载（最迟仍在 6s 回退）；就绪判定本身保持完整条件 + 500ms 稳定不变。
+    fn wait_sign_page_ready(&self) -> Result<(), WebPageError> {
+        let host = self
+            .host
+            .as_ref()
+            .ok_or_else(|| WebPageError::Unavailable("签名页宿主未创建".to_string()))?;
+        let hwnd = self
+            .window
+            .ok_or_else(|| WebPageError::Unavailable("签名页窗口未创建".to_string()))?;
+        host.navigate("https://www.douyin.com/robots.txt")
+            .map_err(|e| WebPageError::Unavailable(format!("加载签名页失败：{e}")))?;
+
+        let start = Instant::now();
+        let deadline = start + READY_TIMEOUT;
+        let mut injected = false;
+        let mut fell_back = false;
+        let mut lightweight_polls = 0u32;
+        loop {
+            let _ = controller::pump_messages();
+            if controller::window_closed_handle(hwnd) {
+                return Err(WebPageError::Closed);
+            }
+            let now = Instant::now();
+            let elapsed = now.duration_since(start);
+            if now >= deadline {
+                return Err(WebPageError::Unavailable("签名页未就绪".to_string()));
+            }
+            if !injected {
+                if let Ok(raw) = host.execute_script(PAGE_STATE_JS) {
+                    if let Some(state) = parse_inner_json(&raw) {
+                        let href = state.get("href").and_then(|v| v.as_str()).unwrap_or("");
+                        let ready = state.get("ready").and_then(|v| v.as_str()).unwrap_or("");
+                        if href.starts_with("https://www.douyin.com") && ready == "complete" {
+                            if let Ok(html_json) = serde_json::to_string(READ_SIGN_PAGE_HTML) {
+                                let script = format!(
+                                    "document.open();document.write({html_json});document.close();"
+                                );
+                                if host.execute_script(&script).is_ok() {
+                                    injected = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if let Ok(raw) = host.execute_script(SIGN_PAGE_READY_JS) {
+                if let Some(state) = parse_inner_json(&raw) {
+                    if state.get("ready").and_then(|v| v.as_bool()) == Some(true) {
+                        return Ok(());
+                    }
+                    if state.get("lightweight").and_then(|v| v.as_bool()) == Some(true) {
+                        lightweight_polls += 1;
+                    } else {
+                        lightweight_polls = 0;
+                    }
+                }
+            }
+            if !fell_back && (elapsed >= FALLBACK_AFTER || lightweight_polls >= 1) {
+                fell_back = true;
+                injected = true;
+                lightweight_polls = 0;
+                let _ = host.navigate("https://www.douyin.com/user/self");
+            }
+            thread::sleep(POLL_INTERVAL);
+        }
+    }
+
+    fn eval(&self, js: &str, timeout: Duration) -> Result<String, WebPageError> {
+        let host = self.host.as_ref().ok_or(WebPageError::Closed)?;
+        let hwnd = self.window.ok_or(WebPageError::Closed)?;
+        eval_async(host, hwnd, js, timeout)
+    }
+
+    fn page_get(
+        &mut self,
+        path_and_query: &str,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, WebPageError> {
+        self.ensure_ready()?;
+        let js = build_page_get_js(path_and_query)?;
+        let raw = self.eval(&js, timeout)?;
+        let reply: PageGetReply = serde_json::from_str(&raw)
+            .map_err(|e| WebPageError::BadReply(format!("页面读取回复解析失败：{e}")))?;
+        classify_page_reply(reply)
+    }
+
+    fn cookies_impl(&mut self) -> Result<Vec<(String, String)>, WebPageError> {
+        self.ensure_webview()?;
+        let host = self.host.as_ref().ok_or(WebPageError::Closed)?;
+        host.cookies().map_err(|e| map_web_error(e, self.window))
+    }
+
+    fn write_cookies_impl(&mut self, cookies: &[(String, String)]) -> Result<(), WebPageError> {
+        self.ensure_webview()?;
+        let host = self.host.as_ref().ok_or(WebPageError::Closed)?;
+        host.write_cookies(cookies)
+            .map_err(|e| map_web_error(e, self.window))
+    }
+
+    /// 在同一 STA 线程上创建可见验证窗口（共享 `user_data_dir` 环境），直到窗口关闭
+    /// 或超时（最长 180s）后销毁；已存在的隐藏签名页宿主保持不变。
+    fn open_verify(&mut self, url: Option<&str>, timeout: Duration) -> Result<(), WebPageError> {
+        controller::set_dpi_awareness();
+        let hwnd = controller::create_window("mydouyin-rs 验证", 800, 900)
+            .map_err(|e| WebPageError::Unavailable(format!("创建验证窗口失败：{e}")))?;
+        controller::show_window(hwnd);
+        let host = match WebHost::create(hwnd, &self.user_data_dir, true) {
+            Ok(host) => host,
+            Err(e) => {
+                controller::destroy_window(hwnd);
+                return Err(WebPageError::Unavailable(format!(
+                    "创建验证页 WebView2 失败：{e}"
+                )));
+            }
+        };
+        let target = url.unwrap_or("https://www.douyin.com/");
+        if let Err(e) = host.navigate(target) {
+            host.close();
+            controller::destroy_window(hwnd);
+            return Err(WebPageError::Js(e.to_string()));
+        }
+
+        let timeout = timeout.min(MAX_VERIFY_TIMEOUT);
+        let deadline = Instant::now() + timeout;
+        loop {
+            let _ = controller::pump_messages();
+            if controller::window_closed_handle(hwnd) {
+                break;
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            thread::sleep(TICK);
+        }
+        host.close();
+        controller::destroy_window(hwnd);
+        Ok(())
+    }
+}
+
+fn map_web_error(e: WebError, hwnd: Option<HWND>) -> WebPageError {
+    if let Some(hwnd) = hwnd {
+        if controller::window_closed_handle(hwnd) {
+            return WebPageError::Closed;
+        }
+    }
+    WebPageError::Js(e.to_string())
+}
+
+fn check_ready(host: &WebHost, hwnd: HWND) -> bool {
+    let _ = controller::pump_messages();
+    if controller::window_closed_handle(hwnd) {
+        return false;
+    }
+    match host.execute_script(SIGN_PAGE_READY_JS) {
+        Ok(raw) => parse_inner_json(&raw)
+            .and_then(|state| state.get("ready").and_then(|v| v.as_bool()))
+            .unwrap_or(false),
+        Err(_) => false,
+    }
+}
+
+/// 把异步 IIFE 函数体包装为「启动 + 写 `window.__mdEval` 标记」脚本。
+fn build_eval_wrapper(id: u64, js_body: &str) -> String {
+    format!(
+        "(function(){{ const id = {id}; window.__mdEval = {{ id, done: false, ok: false, value: null, error: '' }}; \
+         (async () => {{ try {{ const v = await (async () => {{ {js_body} }})(); \
+           window.__mdEval = {{ id, done: true, ok: true, value: JSON.stringify(v === undefined ? null : v), error: '' }}; }} \
+         catch (e) {{ window.__mdEval = {{ id, done: true, ok: false, value: null, error: String(e) }}; }} }})(); \
+         return 'started'; }})()"
+    )
+}
+
+/// 执行异步 JS 并返回 `JSON.stringify(value)` 文本（`execute_script` 不等待 Promise）。
+fn eval_async(
+    host: &WebHost,
+    hwnd: HWND,
+    js_body: &str,
+    timeout: Duration,
+) -> Result<String, WebPageError> {
+    let id = NEXT_EVAL_ID.fetch_add(1, Ordering::Relaxed);
+    let wrapped = build_eval_wrapper(id, js_body);
+    host.execute_script(&wrapped)
+        .map_err(|e| map_web_error(e, Some(hwnd)))?;
+    let poll_js = format!(
+        "JSON.stringify(window.__mdEval && window.__mdEval.id === {id} ? window.__mdEval : null)"
+    );
+    let deadline = Instant::now() + timeout;
+    loop {
+        let _ = controller::pump_messages();
+        if controller::window_closed_handle(hwnd) {
+            return Err(WebPageError::Closed);
+        }
+        if Instant::now() >= deadline {
+            return Err(WebPageError::Timeout);
+        }
+        let raw = host
+            .execute_script(&poll_js)
+            .map_err(|e| map_web_error(e, Some(hwnd)))?;
+        if let Some(state) = parse_inner_json(&raw) {
+            if state.get("done").and_then(|v| v.as_bool()) == Some(true) {
+                if state.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                    return Ok(state
+                        .get("value")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("null")
+                        .to_string());
+                }
+                return Err(WebPageError::Js(
+                    state
+                        .get("error")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                ));
+            }
+        }
+        thread::sleep(TICK);
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct PageGetReply {
+    #[serde(default)]
+    http: u16,
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    verify: bool,
+    #[serde(default, rename = "verifyHeader")]
+    verify_header: String,
+}
+
+fn build_page_get_js(path_and_query: &str) -> Result<String, WebPageError> {
+    let url = format!("https://www.douyin.com{path_and_query}");
+    let url_json = serde_json::to_string(&url)
+        .map_err(|e| WebPageError::BadReply(format!("页面地址序列化失败：{e}")))?;
+    Ok(PAGE_GET_JS.replacen("__URL__", &url_json, 1))
+}
+
+fn classify_page_reply(reply: PageGetReply) -> Result<Vec<u8>, WebPageError> {
+    if reply.verify || !reply.verify_header.trim().is_empty() {
+        return Err(WebPageError::Verify);
+    }
+    if reply.http != 200 {
+        return Err(WebPageError::Js(format!("page HTTP {}", reply.http)));
+    }
+    if reply.text.is_empty() {
+        return Err(WebPageError::Verify);
+    }
+    Ok(reply.text.into_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sign_page_ready_js_checks_full_readiness_condition() {
+        assert!(SIGN_PAGE_READY_JS.contains("document.readyState === 'complete'"));
+        assert!(SIGN_PAGE_READY_JS.contains("window.bdms"));
+        assert!(SIGN_PAGE_READY_JS.contains("window.DTraitSDK"));
+        assert!(SIGN_PAGE_READY_JS.contains("ucSecureConsumerSDK"));
+        assert!(SIGN_PAGE_READY_JS.contains("st.state === 'ready'"));
+        assert!(SIGN_PAGE_READY_JS.contains("__mdSigningSince"));
+        assert!(SIGN_PAGE_READY_JS.contains(">= 500"));
+    }
+
+    #[test]
+    fn eval_wrapper_embeds_id_body_and_marker_contract() {
+        let js = build_eval_wrapper(42, "return { ok: true };");
+        assert!(js.contains("const id = 42;"));
+        assert!(js.contains("window.__mdEval ="));
+        assert!(js.contains("return { ok: true };"));
+        assert!(js.contains("JSON.stringify(v === undefined ? null : v)"));
+        assert!(js.contains("catch (e)"));
+        assert!(js.contains("return 'started';"));
+    }
+
+    #[test]
+    fn page_get_js_embeds_url_and_guards() {
+        let path = "/aweme/v1/web/tab/feed/?device_platform=webapp&aid=6383";
+        let js = build_page_get_js(path).unwrap();
+        assert!(js.contains(
+            "const url = \"https://www.douyin.com/aweme/v1/web/tab/feed/?device_platform=webapp&aid=6383\";"
+        ));
+        assert!(js.contains("document.readyState !== \"complete\" || !window.bdms"));
+        assert!(js.contains("Date.now() - start >= 8000"));
+        assert!(js.contains("captcha_container"));
+        assert!(js.contains("verifyHeader"));
+        assert!(js.contains("x-vc-bdturing-parameters"));
+        assert!(js.contains("setTimeout"));
+        assert!(js.contains("10000"));
+        assert!(js.contains("credentials: \"include\""));
+        assert!(!js.contains("__URL__"));
+    }
+
+    #[test]
+    fn classify_page_reply_maps_verify_http_and_success() {
+        // 成功读取。
+        let ok = classify_page_reply(PageGetReply {
+            http: 200,
+            text: "{\"status_code\":0}".to_string(),
+            verify: false,
+            verify_header: String::new(),
+        })
+        .unwrap();
+        assert_eq!(ok, b"{\"status_code\":0}");
+
+        // captcha/verify 标记 → Verify。
+        assert!(matches!(
+            classify_page_reply(PageGetReply {
+                http: 200,
+                text: String::new(),
+                verify: true,
+                verify_header: String::new(),
+            }),
+            Err(WebPageError::Verify)
+        ));
+
+        // 验证头非空（即使有文本）→ Verify。
+        assert!(matches!(
+            classify_page_reply(PageGetReply {
+                http: 200,
+                text: "{}".to_string(),
+                verify: false,
+                verify_header: "{\"verify\":1}".to_string(),
+            }),
+            Err(WebPageError::Verify)
+        ));
+
+        // HTTP 200 但空文本 → Verify。
+        assert!(matches!(
+            classify_page_reply(PageGetReply {
+                http: 200,
+                text: String::new(),
+                verify: false,
+                verify_header: "  ".to_string(),
+            }),
+            Err(WebPageError::Verify)
+        ));
+
+        // 非 200 → Js("page HTTP N")（含空文本）。
+        let err = classify_page_reply(PageGetReply {
+            http: 403,
+            text: String::new(),
+            verify: false,
+            verify_header: String::new(),
+        })
+        .unwrap_err();
+        assert!(matches!(err, WebPageError::Js(msg) if msg == "page HTTP 403"));
+    }
+}

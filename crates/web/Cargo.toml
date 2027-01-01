@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+mydouyin-api = { path = "../api" }
 webview2-com = "0.39.1"
 windows = { version = "0.62", features = [
     "Win32_Foundation",

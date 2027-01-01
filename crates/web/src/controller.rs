@@ -7,9 +7,11 @@
 //! - `WebHost::create` 要求调用线程尚未以不兼容模式初始化 COM；内部执行
 //!   `CoInitializeEx(None, COINIT_APARTMENTTHREADED)`。
 
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::mpsc;
+use std::sync::{Mutex, OnceLock};
 
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::{
@@ -42,6 +44,8 @@ pub enum WebError {
     Windows(windows::core::Error),
     /// 页面脚本返回的 JSON 解析失败。
     Json(serde_json::Error),
+    /// 线程/文件系统 I/O 失败（如创建签名页 STA 线程）。
+    Io(std::io::Error),
 }
 
 impl std::fmt::Display for WebError {
@@ -52,6 +56,7 @@ impl std::fmt::Display for WebError {
             WebError::WebView2(e) => write!(f, "webview2: {e}"),
             WebError::Windows(e) => write!(f, "windows: {e}"),
             WebError::Json(e) => write!(f, "json: {e}"),
+            WebError::Io(e) => write!(f, "io: {e}"),
         }
     }
 }
@@ -76,6 +81,103 @@ impl From<serde_json::Error> for WebError {
     }
 }
 
+impl From<std::io::Error> for WebError {
+    fn from(e: std::io::Error) -> Self {
+        WebError::Io(e)
+    }
+}
+
+/// Cookie 读取/写入使用的抖音源。
+const DOUYIN_ORIGIN: &str = "https://www.douyin.com";
+
+/// 每个 `user_data_dir` 共享一个 WebView2 环境，使隐藏签名页与可见验证窗可以在
+/// 同一 STA 线程上分别持有控制器并复用同一浏览器进程/配置目录。
+struct SharedEnvironment(ICoreWebView2Environment);
+
+// SAFETY: WebView2 环境对象可在多个控制器/窗口间共享；缓存访问由 `Mutex` 串行化，
+// 仅在持锁时克隆（AddRef）后交回调用线程使用。
+unsafe impl Send for SharedEnvironment {}
+unsafe impl Sync for SharedEnvironment {}
+
+static ENV_CACHE: OnceLock<Mutex<HashMap<PathBuf, SharedEnvironment>>> = OnceLock::new();
+
+fn env_cache_key(user_data_dir: &Path) -> PathBuf {
+    if std::fs::create_dir_all(user_data_dir).is_ok() {
+        std::fs::canonicalize(user_data_dir).unwrap_or_else(|_| user_data_dir.to_path_buf())
+    } else {
+        user_data_dir.to_path_buf()
+    }
+}
+
+fn create_environment(user_data_dir: &Path) -> Result<ICoreWebView2Environment, WebError> {
+    let (tx, rx) = mpsc::channel();
+    let dir = HSTRING::from(user_data_dir.to_string_lossy().as_ref());
+    CreateCoreWebView2EnvironmentCompletedHandler::wait_for_async_operation(
+        Box::new(move |handler| unsafe {
+            let options: ICoreWebView2EnvironmentOptions =
+                CoreWebView2EnvironmentOptions::default().into();
+            CreateCoreWebView2EnvironmentWithOptions(None, &dir, Some(&options), &handler)
+                .map_err(webview2_com::Error::WindowsError)
+        }),
+        Box::new(move |error_code, environment| {
+            error_code?;
+            tx.send(environment)
+                .map_err(|_| windows::core::Error::from(E_POINTER))?;
+            Ok(())
+        }),
+    )?;
+    rx.recv()
+        .map_err(|_| WebError::WebView2(webview2_com::Error::SendError))?
+        .ok_or_else(|| WebError::Windows(windows::core::Error::from(E_POINTER)))
+}
+
+fn environment_for(user_data_dir: &Path) -> Result<ICoreWebView2Environment, WebError> {
+    let key = env_cache_key(user_data_dir);
+    let cache = ENV_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(env) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return Ok(env.0.clone());
+    }
+    let environment = create_environment(user_data_dir)?;
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = guard
+        .entry(key)
+        .or_insert_with(|| SharedEnvironment(environment.clone()));
+    Ok(entry.0.clone())
+}
+
+fn collect_cookies(
+    manager: &ICoreWebView2CookieManager,
+    uri: &str,
+) -> Result<Vec<ICoreWebView2Cookie>, WebError> {
+    let uri = HSTRING::from(uri);
+    let manager = manager.clone();
+    let (tx, rx) = mpsc::channel();
+    GetCookiesCompletedHandler::wait_for_async_operation(
+        Box::new(move |handler| unsafe {
+            manager
+                .GetCookies(&uri, &handler)
+                .map_err(webview2_com::Error::WindowsError)
+        }),
+        Box::new(move |error_code, list| {
+            error_code?;
+            let list = list.ok_or_else(|| windows::core::Error::from(E_POINTER))?;
+            let mut count = 0u32;
+            unsafe {
+                list.Count(&mut count)?;
+            }
+            let mut out = Vec::with_capacity(count as usize);
+            for i in 0..count {
+                out.push(unsafe { list.GetValueAtIndex(i)? });
+            }
+            tx.send(out)
+                .map_err(|_| windows::core::Error::from(E_POINTER))?;
+            Ok(())
+        }),
+    )?;
+    rx.recv()
+        .map_err(|_| WebError::WebView2(webview2_com::Error::SendError))
+}
+
 /// WebView2 宿主：持有控制器与 WebView 实例（必须在 UI 线程上使用）。
 pub struct WebHost {
     controller: ICoreWebView2Controller,
@@ -96,28 +198,8 @@ impl WebHost {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok();
         }
 
-        // 2. 创建 WebView2 环境（指定独立 user data folder）。
-        let environment: ICoreWebView2Environment = {
-            let (tx, rx) = mpsc::channel();
-            let dir = HSTRING::from(user_data_dir.to_string_lossy().as_ref());
-            CreateCoreWebView2EnvironmentCompletedHandler::wait_for_async_operation(
-                Box::new(move |handler| unsafe {
-                    let options: ICoreWebView2EnvironmentOptions =
-                        CoreWebView2EnvironmentOptions::default().into();
-                    CreateCoreWebView2EnvironmentWithOptions(None, &dir, Some(&options), &handler)
-                        .map_err(webview2_com::Error::WindowsError)
-                }),
-                Box::new(move |error_code, environment| {
-                    error_code?;
-                    tx.send(environment)
-                        .map_err(|_| windows::core::Error::from(E_POINTER))?;
-                    Ok(())
-                }),
-            )?;
-            rx.recv()
-                .map_err(|_| WebError::WebView2(webview2_com::Error::SendError))?
-                .ok_or_else(|| WebError::Windows(windows::core::Error::from(E_POINTER)))?
-        };
+        // 2. 取（或创建）按 user data folder 缓存的 WebView2 环境。
+        let environment = environment_for(user_data_dir)?;
 
         // 3. 创建控制器（绑定到父窗口）。
         let controller: ICoreWebView2Controller = {
@@ -200,44 +282,63 @@ impl WebHost {
             .map_err(|_| WebError::WebView2(webview2_com::Error::SendError))
     }
 
-    /// 读取 `https://www.douyin.com` 的 Cookie（名称与值）。
-    pub fn cookies(&self) -> Result<Vec<(String, String)>, WebError> {
+    fn cookie_manager(&self) -> Result<ICoreWebView2CookieManager, WebError> {
         // CookieManager 位于 ICoreWebView2_2 上。
         let webview2: ICoreWebView2_2 = self.webview.cast()?;
-        let manager = unsafe { webview2.CookieManager()? };
-        let uri = HSTRING::from("https://www.douyin.com");
-        let (tx, rx) = mpsc::channel();
-        GetCookiesCompletedHandler::wait_for_async_operation(
-            Box::new(move |handler| unsafe {
-                manager
-                    .GetCookies(&uri, &handler)
-                    .map_err(webview2_com::Error::WindowsError)
-            }),
-            Box::new(move |error_code, list| {
-                error_code?;
-                let list = list.ok_or_else(|| windows::core::Error::from(E_POINTER))?;
-                let mut count = 0u32;
+        Ok(unsafe { webview2.CookieManager()? })
+    }
+
+    /// 读取 `https://www.douyin.com` 的 Cookie（名称与值）。
+    pub fn cookies(&self) -> Result<Vec<(String, String)>, WebError> {
+        let manager = self.cookie_manager()?;
+        let cookies = collect_cookies(&manager, DOUYIN_ORIGIN)?;
+        let mut out = Vec::with_capacity(cookies.len());
+        for cookie in cookies {
+            let mut name = windows::core::PWSTR::null();
+            let mut value = windows::core::PWSTR::null();
+            unsafe {
+                cookie.Name(&mut name)?;
+                cookie.Value(&mut value)?;
+            }
+            out.push((take_pwstr(name), take_pwstr(value)));
+        }
+        Ok(out)
+    }
+
+    /// 替换写入 `https://www.douyin.com` 下的 Cookie。
+    ///
+    /// 对每个待写名称先删除已有同名 Cookie（避免 HttpOnly 标记差异导致旧值残留并产生
+    /// 同名重复），再以 `.douyin.com` / `/`、HttpOnly+Secure 创建并 `AddOrUpdateCookie`。
+    pub fn write_cookies(&self, cookies: &[(String, String)]) -> Result<(), WebError> {
+        let manager = self.cookie_manager()?;
+        let wanted: HashSet<&str> = cookies.iter().map(|(name, _)| name.as_str()).collect();
+
+        for cookie in collect_cookies(&manager, DOUYIN_ORIGIN)? {
+            let mut name = windows::core::PWSTR::null();
+            unsafe {
+                cookie.Name(&mut name)?;
+            }
+            let name = take_pwstr(name);
+            if wanted.contains(name.as_str()) {
                 unsafe {
-                    list.Count(&mut count)?;
+                    manager.DeleteCookie(&cookie)?;
                 }
-                let mut out = Vec::with_capacity(count as usize);
-                for i in 0..count {
-                    let cookie = unsafe { list.GetValueAtIndex(i)? };
-                    let mut name = windows::core::PWSTR::null();
-                    let mut value = windows::core::PWSTR::null();
-                    unsafe {
-                        cookie.Name(&mut name)?;
-                        cookie.Value(&mut value)?;
-                    }
-                    out.push((take_pwstr(name), take_pwstr(value)));
-                }
-                tx.send(out)
-                    .map_err(|_| windows::core::Error::from(E_POINTER))?;
-                Ok(())
-            }),
-        )?;
-        rx.recv()
-            .map_err(|_| WebError::WebView2(webview2_com::Error::SendError))
+            }
+        }
+
+        let domain = HSTRING::from(".douyin.com");
+        let path = HSTRING::from("/");
+        for (name, value) in cookies {
+            let name = HSTRING::from(name.as_str());
+            let value = HSTRING::from(value.as_str());
+            let cookie = unsafe { manager.CreateCookie(&name, &value, &domain, &path)? };
+            unsafe {
+                cookie.SetIsHttpOnly(true)?;
+                cookie.SetIsSecure(true)?;
+                manager.AddOrUpdateCookie(&cookie)?;
+            }
+        }
+        Ok(())
     }
 
     /// 关闭控制器，销毁 WebView2 浏览器进程关联。
@@ -263,6 +364,8 @@ const HOST_CLASS: PCWSTR = w!("MydouyinWebHost");
 
 static CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
 static WINDOW_CLOSED: AtomicBool = AtomicBool::new(false);
+/// 最近被销毁窗口的 HWND（0 表示无）；用于区分同线程上多个窗口（隐藏签名页 + 验证窗）。
+static WINDOW_CLOSED_HWND: AtomicIsize = AtomicIsize::new(0);
 
 /// 设置进程 DPI 感知（已设置过时忽略失败）。
 pub(crate) fn set_dpi_awareness() {
@@ -283,6 +386,7 @@ pub(crate) fn create_window(title: &str, width: i32, height: i32) -> Result<HWND
             RegisterClassW(&window_class);
         }
         WINDOW_CLOSED.store(false, Ordering::SeqCst);
+        WINDOW_CLOSED_HWND.store(0, Ordering::SeqCst);
         let title = HSTRING::from(title);
         let hwnd = CreateWindowExW(
             Default::default(),
@@ -333,9 +437,14 @@ pub(crate) fn pump_messages() -> bool {
     false
 }
 
-/// 窗口是否已被关闭/销毁。
+/// 窗口是否已被关闭/销毁（单窗口调用方使用）。
 pub(crate) fn window_closed() -> bool {
     WINDOW_CLOSED.load(Ordering::SeqCst)
+}
+
+/// 指定窗口是否已被关闭/销毁（同线程多窗口时不与其它窗口混淆）。
+pub(crate) fn window_closed_handle(hwnd: HWND) -> bool {
+    WINDOW_CLOSED_HWND.load(Ordering::SeqCst) == hwnd.0 as isize
 }
 
 extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -347,6 +456,7 @@ extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             }
             WM_DESTROY => {
                 WINDOW_CLOSED.store(true, Ordering::SeqCst);
+                WINDOW_CLOSED_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
                 PostQuitMessage(0);
                 LRESULT(0)
             }

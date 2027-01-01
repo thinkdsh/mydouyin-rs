@@ -48,7 +48,8 @@ pub const READ_SIGN_PAGE_HTML: &str = r#"<!DOCTYPE html><html><head><meta charse
 </head><body><div id="captcha_container"></div></body></html>"#;
 
 /// 在 douyin.com 源下探测页面与文档状态，用于决定何时注入签名页 HTML。
-const PAGE_STATE_JS: &str = "JSON.stringify({href: location.href, ready: document.readyState})";
+pub(crate) const PAGE_STATE_JS: &str =
+    "JSON.stringify({href: location.href, ready: document.readyState})";
 
 /// 探测签名脚本就绪状态（`typeof` 结果字符串）。
 const READY_JS: &str = "JSON.stringify({bdms: typeof window.bdms, glue: typeof window._SdkGlueInit, acrawler: typeof window.byted_acrawler})";
@@ -166,12 +167,12 @@ pub fn probe_sign_page(
 }
 
 /// 解析 ExecuteScript 返回的 JSON 字符串字面量（脚本返回字符串时外层是 JSON 字符串）。
-fn parse_inner_string(raw: &str) -> Option<String> {
+pub(crate) fn parse_inner_string(raw: &str) -> Option<String> {
     serde_json::from_str::<String>(raw).ok()
 }
 
 /// 解析内层 JSON 文本（若外层本身是对象则直接解析）。
-fn parse_inner_json(raw: &str) -> Option<Value> {
+pub(crate) fn parse_inner_json(raw: &str) -> Option<Value> {
     if let Ok(text) = serde_json::from_str::<String>(raw) {
         serde_json::from_str::<Value>(&text).ok()
     } else {

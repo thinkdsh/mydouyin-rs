@@ -6,5 +6,9 @@
 pub mod controller;
 pub mod login;
 pub mod sign_page;
+#[cfg(windows)]
+pub mod write_page;
 
 pub use controller::WebError;
+#[cfg(windows)]
+pub use write_page::WritePageHost;

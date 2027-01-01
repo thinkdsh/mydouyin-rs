@@ -5,3 +5,5 @@
 
 #[cfg(windows)]
 pub mod secure;
+
+pub mod update;

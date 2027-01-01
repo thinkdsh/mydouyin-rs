@@ -27,6 +27,10 @@ pub struct FeedItem {
     pub desc: String,
     pub author: String,
     pub author_avatar: String,
+    /// 作者数字 UID（`author.uid`，字符串或数字）。
+    pub author_uid: String,
+    /// 作者 sec_uid（`author.sec_uid`）。
+    pub author_sec_uid: String,
     pub cover: String,
     pub play_url: String,
     pub backup_urls: Vec<String>,
@@ -39,6 +43,14 @@ pub struct FeedItem {
     pub commerce: bool,
     pub likes: i64,
     pub comments: i64,
+    /// 作品类型（`aweme_type`，68 为图文）。
+    pub aweme_type: i64,
+    /// 作者关注状态（0 未关注 / 1 已关注 / 2 互关）。
+    pub follow_status: i64,
+    /// 当前账号是否已点赞（`digged == 1`）。
+    pub liked: bool,
+    /// 当前账号是否已收藏（`saved == 1`）。
+    pub saved: bool,
 }
 
 pub const QUALITY_CLASSES: [(&str, u32, u32); 6] = [
@@ -326,6 +338,20 @@ fn first_url(v: Option<&Value>) -> String {
         .to_string()
 }
 
+/// 字符串或数字统一转字符串（缺失/其它类型 → 空串）。
+fn string_or_number(v: Option<&Value>) -> String {
+    match v {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Number(n)) => n.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// 互动标记：字段等于数字 1 视为 true（缺失 → false）。
+fn flag_is_one(v: Option<&Value>) -> bool {
+    v.and_then(Value::as_i64) == Some(1)
+}
+
 fn parse_live_card(a: &Value, id: &str) -> FeedItem {
     let cell = a.get("cell_room").unwrap_or(&Value::Null);
     let raw = match cell.get("rawdata") {
@@ -377,6 +403,12 @@ fn parse_live_card(a: &Value, id: &str) -> FeedItem {
         desc,
         author,
         author_avatar,
+        author_uid: string_or_number(a.pointer("/author/uid")),
+        author_sec_uid: a
+            .pointer("/author/sec_uid")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
         cover,
         play_url: String::new(),
         backup_urls: Vec::new(),
@@ -395,6 +427,13 @@ fn parse_live_card(a: &Value, id: &str) -> FeedItem {
             .pointer("/statistics/comment_count")
             .and_then(Value::as_i64)
             .unwrap_or(0),
+        aweme_type: a.get("aweme_type").and_then(Value::as_i64).unwrap_or(0),
+        follow_status: a
+            .pointer("/author/follow_status")
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
+        liked: flag_is_one(a.get("digged")),
+        saved: flag_is_one(a.get("saved")),
     }
 }
 
@@ -433,6 +472,12 @@ pub fn parse_aweme(a: &Value) -> Option<FeedItem> {
             .unwrap_or("")
             .to_string(),
         author_avatar: first_url(a.pointer("/author/avatar_thumb")),
+        author_uid: string_or_number(a.pointer("/author/uid")),
+        author_sec_uid: a
+            .pointer("/author/sec_uid")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
         cover: first_url(video.get("cover")),
         play_url,
         backup_urls,
@@ -451,6 +496,13 @@ pub fn parse_aweme(a: &Value) -> Option<FeedItem> {
             .pointer("/statistics/comment_count")
             .and_then(Value::as_i64)
             .unwrap_or(0),
+        aweme_type: a.get("aweme_type").and_then(Value::as_i64).unwrap_or(0),
+        follow_status: a
+            .pointer("/author/follow_status")
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
+        liked: flag_is_one(a.get("digged")),
+        saved: flag_is_one(a.get("saved")),
     })
 }
 
@@ -706,6 +758,74 @@ mod tests {
         assert!(is_commerce(&json!({"commerce_info": {"is_x": true}})));
         assert!(is_commerce(&json!({"is_star_atlas": true})));
         assert!(!is_commerce(&json!({"desc": "普通视频"})));
+    }
+
+    #[test]
+    fn parses_interaction_fields() {
+        let a = json!({
+            "aweme_id": "7372484719365098803",
+            "aweme_type": 68,
+            "desc": "图文互动字段",
+            "digged": 1,
+            "saved": 1,
+            "author": {
+                "nickname": "作者C",
+                "uid": "1234567890",
+                "sec_uid": "MS4wLjABAAAAsecuid",
+                "follow_status": 2
+            },
+            "statistics": {"digg_count": 321, "comment_count": 7},
+            "video": {
+                "duration": 0,
+                "play_addr": {
+                    "width": 1080,
+                    "height": 1440,
+                    "url_list": ["https://v3-dy.example/aweme/v1/play/?video_id=68"]
+                }
+            }
+        });
+        let it = parse_aweme(&a).unwrap();
+        assert_eq!(it.aweme_type, 68);
+        assert_eq!(it.author_uid, "1234567890");
+        assert_eq!(it.author_sec_uid, "MS4wLjABAAAAsecuid");
+        assert_eq!(it.follow_status, 2);
+        assert!(it.liked);
+        assert!(it.saved);
+        assert_eq!(it.likes, 321);
+        assert_eq!(it.comments, 7);
+
+        // author.uid 为数字时转字符串；digged/saved 非 1 视为未点赞/未收藏。
+        let b = json!({
+            "aweme_id": "2",
+            "aweme_type": 0,
+            "digged": 0,
+            "saved": 2,
+            "author": {"nickname": "作者D", "uid": 987654321i64, "follow_status": 1},
+            "video": {
+                "play_addr": {"url_list": ["https://v3-dy.example/aweme/v1/play/?video_id=2"]}
+            }
+        });
+        let it = parse_aweme(&b).unwrap();
+        assert_eq!(it.author_uid, "987654321");
+        assert_eq!(it.author_sec_uid, "");
+        assert_eq!(it.follow_status, 1);
+        assert!(!it.liked);
+        assert!(!it.saved);
+
+        // 缺失互动/作者字段：false/0/空串。
+        let c = json!({
+            "aweme_id": "3",
+            "video": {
+                "play_addr": {"url_list": ["https://v3-dy.example/aweme/v1/play/?video_id=3"]}
+            }
+        });
+        let it = parse_aweme(&c).unwrap();
+        assert_eq!(it.aweme_type, 0);
+        assert_eq!(it.author_uid, "");
+        assert_eq!(it.author_sec_uid, "");
+        assert_eq!(it.follow_status, 0);
+        assert!(!it.liked);
+        assert!(!it.saved);
     }
 
     #[test]

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use mydouyin_core::history::HistoryEntry;
-use mydouyin_core::runtime::{AccountView, CoreEvent, CoreHandle, UiCommand};
+use mydouyin_core::runtime::{AccountView, CoreEvent, CoreHandle, InteractionSnapshot, UiCommand};
 use mydouyin_core::settings::Settings;
 use mydouyin_media::mf::VideoFrame;
 
@@ -45,6 +45,8 @@ pub const VERIFY_MODAL_TITLE: &str = "抖音要求验证，请在弹出的窗口
 struct CurrentMeta {
     desc: String,
     author: String,
+    /// 作者数字 UID（空表示缺失：禁用关注按钮）。
+    author_uid: String,
     qualities: Vec<String>,
     quality: String,
     resumed_from_ms: i64,
@@ -84,6 +86,10 @@ pub struct MydouyinApp {
     clear_screen: bool,
     scale_mode: ScaleMode,
     error_banner: Option<String>,
+    /// 当前视频互动状态（来自 `CoreEvent::Interaction`，含乐观更新与回滚）。
+    interaction: Option<InteractionSnapshot>,
+    /// 评论抽屉开关本地状态（X 快捷键切换；Task 6 渲染实际评论面板）。
+    comments_open: bool,
     shot: Option<PathBuf>,
     shot_requested: bool,
     frames_shown: u64,
@@ -134,6 +140,8 @@ impl MydouyinApp {
             clear_screen: false,
             scale_mode: ScaleMode::Fit,
             error_banner: None,
+            interaction: None,
+            comments_open: false,
             shot,
             shot_requested: false,
             frames_shown: 0,
@@ -156,6 +164,7 @@ impl MydouyinApp {
                 CoreEvent::VideoStarted {
                     desc,
                     author,
+                    author_uid,
                     width,
                     height,
                     duration_ms,
@@ -168,6 +177,7 @@ impl MydouyinApp {
                     self.meta = Some(CurrentMeta {
                         desc,
                         author,
+                        author_uid,
                         qualities,
                         quality,
                         resumed_from_ms,
@@ -248,6 +258,7 @@ impl MydouyinApp {
                 }
                 // Task 6 消费后台读取结果；当前 UI 暂无页面读取展示，忽略。
                 CoreEvent::ReadData { .. } => {}
+                CoreEvent::Interaction(snapshot) => self.interaction = Some(snapshot),
                 CoreEvent::Error(msg) => self.error_banner = Some(msg),
             }
         }
@@ -309,6 +320,17 @@ impl MydouyinApp {
             ShortcutAction::ToggleFullscreen => {
                 let next = !self.fullscreen;
                 self.set_fullscreen(ctx, next);
+            }
+            ShortcutAction::ToggleLike => self.handle.send(UiCommand::ToggleLike),
+            ShortcutAction::ToggleCollect => self.handle.send(UiCommand::ToggleCollect),
+            ShortcutAction::ToggleComments => {
+                // 验证进行中不切换评论抽屉（与其它面板一致，由验证模态独占交互）。
+                if self.verify_active {
+                    return;
+                }
+                let (next, cmd) = comments_toggle(self.comments_open);
+                self.comments_open = next;
+                self.handle.send(cmd);
             }
             ShortcutAction::Escape => {
                 // 验证进行中不可关闭模态，也不响应 Escape 关闭其他面板。
@@ -556,6 +578,30 @@ impl MydouyinApp {
                             }
                             if ui.button("下一条").clicked() {
                                 cmds.push(UiCommand::Next);
+                            }
+
+                            // 互动：点赞（赞 + 计数，已赞高亮）、收藏、关注（无作者 UID 禁用）。
+                            if let Some(inter) = self.interaction.clone() {
+                                let like_text = like_label(inter.like_count);
+                                if ui.selectable_label(inter.liked, like_text).clicked() {
+                                    cmds.push(UiCommand::ToggleLike);
+                                }
+                                if ui.selectable_label(inter.saved, "收藏").clicked() {
+                                    cmds.push(UiCommand::ToggleCollect);
+                                }
+                                let can_follow = self
+                                    .meta
+                                    .as_ref()
+                                    .is_some_and(|m| !m.author_uid.trim().is_empty());
+                                if ui
+                                    .add_enabled(
+                                        can_follow,
+                                        egui::Button::new(follow_label(inter.follow_status)),
+                                    )
+                                    .clicked()
+                                {
+                                    cmds.push(UiCommand::ToggleFollow);
+                                }
                             }
 
                             if self.mini_mode {
@@ -1101,6 +1147,31 @@ impl eframe::App for MydouyinApp {
     }
 }
 
+/// 关注状态 → 按钮文案（0 未关注、1 已关注、2 互关）。
+fn follow_label(follow_status: i64) -> &'static str {
+    match follow_status {
+        1 => "已关注",
+        2 => "互关",
+        _ => "关注",
+    }
+}
+
+/// 点赞按钮文案：文字“赞”+ 计数（高亮由 `selectable_label(liked, ..)` 负责）。
+fn like_label(like_count: i64) -> String {
+    format!("赞 {}", like_count.max(0))
+}
+
+/// X 评论开关：返回 `(下一状态, 应发送的 UiCommand)`（Task 6 渲染实际评论面板）。
+fn comments_toggle(open: bool) -> (bool, UiCommand) {
+    let next = !open;
+    let cmd = if next {
+        UiCommand::OpenComments
+    } else {
+        UiCommand::CloseComments
+    };
+    (next, cmd)
+}
+
 /// 验证模态正文（hint + 可选场景）；纯映射便于单测。
 fn verify_modal_lines(hint: Option<&str>, scene: Option<&str>) -> Vec<String> {
     let mut lines = Vec::new();
@@ -1155,6 +1226,24 @@ fn save_png(path: &Path, img: &egui::ColorImage) -> Result<(), Box<dyn std::erro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interaction_labels_and_comments_toggle() {
+        assert_eq!(follow_label(0), "关注");
+        assert_eq!(follow_label(1), "已关注");
+        assert_eq!(follow_label(2), "互关");
+        assert_eq!(follow_label(-1), "关注");
+        assert_eq!(like_label(0), "赞 0");
+        assert_eq!(like_label(1234), "赞 1234");
+        assert_eq!(like_label(-5), "赞 0");
+
+        let (open, cmd) = comments_toggle(false);
+        assert!(open);
+        assert!(matches!(cmd, UiCommand::OpenComments));
+        let (closed, cmd) = comments_toggle(true);
+        assert!(!closed);
+        assert!(matches!(cmd, UiCommand::CloseComments));
+    }
 
     #[test]
     fn verify_modal_lines_include_hint_and_scene() {

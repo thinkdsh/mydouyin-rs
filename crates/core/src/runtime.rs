@@ -20,6 +20,7 @@ use mydouyin_api::client::DouyinClient;
 use mydouyin_api::feed::{parse_feed, FeedItem, FEED_PATH};
 use mydouyin_api::http::{ApiError, DEFAULT_PROFILE};
 use mydouyin_api::web::{WebPage, WebPageError, WriteReply, WriteRequest};
+use mydouyin_api::write_ops::{collect_request, follow_request, like_request};
 use mydouyin_media::mf::VideoFrame;
 use mydouyin_media::player::{Player, PlayerCommand, PlayerEvent, PlayerMeta, PlayerOptions};
 use mydouyin_media::proxy::MediaProxy;
@@ -39,7 +40,9 @@ use crate::verify::{
     MSG_VERIFY_TIMEOUT, ON_PAGE_WINDOW, RESEND_TIMEOUT, VERIFY_PAGE_TIMEOUT,
 };
 pub use crate::verify::{CommentDraft, ImageAttachment, InteractionSnapshot, WriteContext};
-use crate::write::{send_write, PendingWrite, WriteFailure, WriteGate, DEFAULT_RETRY_DELAY};
+use crate::write::{
+    send_write, validate_follow_reply, PendingWrite, WriteFailure, WriteGate, DEFAULT_RETRY_DELAY,
+};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
 const PROGRESS_SAVE_INTERVAL: Duration = Duration::from_secs(2);
@@ -73,6 +76,9 @@ const LOGIN_TIMEOUT: Duration = Duration::from_secs(180);
 const MSG_VERIFY_BUSY: &str = "正在等待验证完成";
 /// 未登录时写操作的固定提示。
 const MSG_WRITE_NEED_LOGIN: &str = "请先登录后再操作";
+/// 未登录时点击互动（点赞/收藏/关注）的固定提示（引导打开账号菜单）。
+pub const MSG_INTERACTION_NEED_LOGIN: &str =
+    "请先登录后再操作（可在右上角账号菜单扫码或导入 Cookie）";
 /// 同会话签名页正在关闭时的固定提示（阻止复用同一 WebView2 user_data_dir）。
 const MSG_PAGE_DRAINING: &str = "该账号页面正在关闭，请稍后重试";
 /// 登录/导入进行中提交写操作的固定提示。
@@ -149,6 +155,16 @@ pub enum UiCommand {
         session: String,
     },
     Logout,
+    /// 点赞 / 取消点赞（当前视频乐观更新后经写闸门提交）。
+    ToggleLike,
+    /// 收藏 / 取消收藏。
+    ToggleCollect,
+    /// 关注 / 取消关注。
+    ToggleFollow,
+    /// 打开评论抽屉（Task 5 仅记录请求标志；Task 6 接入实际评论加载/面板）。
+    OpenComments,
+    /// 关闭评论抽屉。
+    CloseComments,
     Shutdown,
 }
 
@@ -185,6 +201,8 @@ pub enum CoreEvent {
         id: String,
         desc: String,
         author: String,
+        /// 作者数字 UID（空表示字段缺失，UI 据此禁用关注按钮）。
+        author_uid: String,
         width: u32,
         height: u32,
         duration_ms: i64,
@@ -208,6 +226,8 @@ pub enum CoreEvent {
         muted: bool,
         loop_one: bool,
     },
+    /// 当前视频互动状态（乐观更新或回滚后均发出，供 UI 刷新按钮与计数）。
+    Interaction(InteractionSnapshot),
     Error(String),
 }
 
@@ -501,6 +521,131 @@ pub fn write_result_applies(
     outcome_session == current_session && outcome_generation == current_generation
 }
 
+/// 互动切换类型（点赞 / 收藏 / 关注）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InteractionToggle {
+    Like,
+    Collect,
+    Follow,
+}
+
+/// 按 before/desired 计算点赞数（取消点赞不低于 0；状态未变化时计数不变）。
+pub fn toggled_like_count(before_liked: bool, before_count: i64, desired: bool) -> i64 {
+    match (before_liked, desired) {
+        (false, true) => before_count.saturating_add(1),
+        (true, false) => before_count.saturating_sub(1).max(0),
+        _ => before_count,
+    }
+}
+
+/// 计算乐观互动状态：返回 `(新快照, desired)`。
+///
+/// - Like：`liked = !before.liked`，`like_count ± 1`；
+/// - Collect：`saved = !before.saved`；
+/// - Follow：`desired = follow_status == 0`，乐观 `follow_status = 1|0`（权威值以回复为准）。
+pub fn optimistic_interaction(
+    before: &InteractionSnapshot,
+    toggle: InteractionToggle,
+) -> (InteractionSnapshot, bool) {
+    let mut next = before.clone();
+    let desired = match toggle {
+        InteractionToggle::Like => {
+            let desired = !before.liked;
+            next.liked = desired;
+            next.like_count = toggled_like_count(before.liked, before.like_count, desired);
+            desired
+        }
+        InteractionToggle::Collect => {
+            let desired = !before.saved;
+            next.saved = desired;
+            desired
+        }
+        InteractionToggle::Follow => {
+            let desired = before.follow_status == 0;
+            next.follow_status = if desired { 1 } else { 0 };
+            desired
+        }
+    };
+    (next, desired)
+}
+
+/// 切换视频时的互动快照：同一视频（清晰度切换/详情重试）保留当前会话状态，
+/// 其它情况按条目解析字段初始化。
+pub fn interaction_for_item(
+    current: Option<&InteractionSnapshot>,
+    item: &FeedItem,
+) -> InteractionSnapshot {
+    if let Some(snapshot) = current {
+        if snapshot.aweme_id == item.id {
+            return snapshot.clone();
+        }
+    }
+    InteractionSnapshot {
+        aweme_id: item.id.clone(),
+        liked: item.liked,
+        saved: item.saved,
+        follow_status: item.follow_status,
+        like_count: item.likes,
+    }
+}
+
+/// 把写成功应用到当前互动快照（仅当 `ctx` 对应同一 `aweme_id` 时改状态）。
+///
+/// - Like：保持 `liked = desired`，`like_count` 按 `before → desired` 调整；
+/// - Collect：`saved = desired`；
+/// - Follow：校验回复 `follow_status` 与 `desired` 一致后更新，否则返回中文错误原因
+///   （调用方负责回滚乐观状态并提示）。
+pub fn apply_interaction_success(
+    current: &mut InteractionSnapshot,
+    ctx: &WriteContext,
+    reply: &WriteReply,
+) -> Result<(), String> {
+    match ctx {
+        WriteContext::Like {
+            aweme_id,
+            desired,
+            before,
+        } => {
+            if current.aweme_id == *aweme_id {
+                current.liked = *desired;
+                current.like_count = toggled_like_count(before.liked, before.like_count, *desired);
+            }
+            Ok(())
+        }
+        WriteContext::Collect {
+            aweme_id, desired, ..
+        } => {
+            if current.aweme_id == *aweme_id {
+                current.saved = *desired;
+            }
+            Ok(())
+        }
+        WriteContext::Follow {
+            aweme_id, desired, ..
+        } => {
+            let status = validate_follow_reply(reply, *desired)?;
+            if current.aweme_id == *aweme_id {
+                current.follow_status = status;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// 互动写失败/验证失败回滚：仅当 snapshot 仍对应 `before` 的视频时整体恢复 `before`。
+/// 返回是否发生回滚。
+pub fn rollback_interaction(
+    current: &mut InteractionSnapshot,
+    before: &InteractionSnapshot,
+) -> bool {
+    if current.aweme_id != before.aweme_id {
+        return false;
+    }
+    *current = before.clone();
+    true
+}
+
 /// 读取验证启动守卫（纯逻辑，可离线单测）：返回 Err(固定中文提示)。
 fn read_verify_start_guard(
     pending_busy: bool,
@@ -601,6 +746,7 @@ fn video_started_event(
         id: item.id.clone(),
         desc: item.desc.clone(),
         author: item.author.clone(),
+        author_uid: item.author_uid.clone(),
         width,
         height,
         duration_ms,
@@ -1244,6 +1390,13 @@ struct CurrentPlayback {
     resumed_from_ms: i64,
 }
 
+/// 当前视频的互动写请求元数据（不进入 `InteractionSnapshot`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InteractionMeta {
+    aweme_type: i64,
+    author_uid: String,
+}
+
 struct CoreState {
     config_dir: PathBuf,
     settings: Settings,
@@ -1316,6 +1469,13 @@ struct CoreState {
     generation_shared: Arc<AtomicU64>,
     /// 已完成的后台读取结果队列（供 Task 6 消费）。
     read_results: VecDeque<(ReadPurpose, Result<Vec<u8>, String>)>,
+    /// 当前视频互动元数据（aweme_type/author_uid），用于构造点赞/收藏/关注写请求。
+    interaction_meta: Option<InteractionMeta>,
+    /// 当前视频互动状态快照（当前会话权威值；乐观更新/回滚均广播 `Interaction`）。
+    interaction: Option<InteractionSnapshot>,
+    /// 评论抽屉开关请求标志（Task 5 仅记录；Task 6 接入实际评论加载/面板）。
+    #[allow(dead_code)]
+    comments_open: bool,
 }
 
 impl CoreState {
@@ -1391,6 +1551,9 @@ impl CoreState {
             on_page_until: None,
             generation_shared: Arc::new(AtomicU64::new(0)),
             read_results: VecDeque::new(),
+            interaction_meta: None,
+            interaction: None,
+            comments_open: false,
         }
     }
 
@@ -1433,6 +1596,30 @@ impl CoreState {
             current: self.logged_in_profile.clone(),
             list,
         });
+    }
+
+    /// 广播当前互动快照（乐观更新、写成功、回滚、切换视频均调用）。
+    fn emit_interaction(&self) {
+        if let Some(snapshot) = self.interaction.clone() {
+            let _ = self.evt_tx.send(CoreEvent::Interaction(snapshot));
+        }
+    }
+
+    /// 当前视频元数据建立时初始化互动快照并广播；同一视频（清晰度切换/详情重试）
+    /// 保留当前会话互动状态，不被解析时的旧值覆盖。
+    fn begin_interaction(&mut self, item: &FeedItem) {
+        self.interaction_meta = Some(InteractionMeta {
+            aweme_type: item.aweme_type,
+            author_uid: item.author_uid.clone(),
+        });
+        self.interaction = Some(interaction_for_item(self.interaction.as_ref(), item));
+        self.emit_interaction();
+    }
+
+    /// 当前是否存在有效登录账号。
+    fn has_login(&self) -> bool {
+        !self.accounts.current.is_empty()
+            && self.accounts.index_of(&self.accounts.current).is_some()
     }
 
     fn sync_logged_in_profile(&mut self) {
@@ -1925,7 +2112,6 @@ impl CoreState {
     /// 统一写入口（Task 5/7/8 的点赞/收藏/关注/评论/弹幕均经此提交）：
     /// 未登录/验证中/登录中/页面关闭中直接报错并回滚；页面创建、Cookie 推送、prepare 与写
     /// 请求全部在后台线程执行，不在 core 线程阻塞；结果回传 core 线程。
-    #[allow(dead_code)]
     fn submit_write(&mut self, ctx: WriteContext, request: WriteRequest) {
         if self.pending_verify.is_some() {
             self.rollback_write_context(&ctx);
@@ -2421,17 +2607,131 @@ impl CoreState {
         self.push_read_result(purpose, result);
     }
 
-    /// 写成功后的统一收尾（Task 5/7/8 在此按 `ctx` 应用乐观状态并发送对应事件）。
+    /// 写成功后的统一收尾（按 `ctx` 应用乐观状态/权威值并广播 `Interaction`）。
     fn apply_write_success(&mut self, ctx: &WriteContext, reply: &WriteReply) {
-        let _ = (ctx, reply);
+        let aweme_id = match ctx {
+            WriteContext::Like { aweme_id, .. }
+            | WriteContext::Collect { aweme_id, .. }
+            | WriteContext::Follow { aweme_id, .. } => aweme_id.clone(),
+            // 其它写操作（评论/评论点赞/弹幕）由 Task 7/8 在此扩展。
+            _ => return,
+        };
+        let Some(mut current) = self.interaction.clone() else {
+            return;
+        };
+        // 已切换到其它视频：旧视频的写成功不覆盖当前展示状态。
+        if current.aweme_id != aweme_id {
+            return;
+        }
+        match apply_interaction_success(&mut current, ctx, reply) {
+            Ok(()) => {
+                self.interaction = Some(current);
+                self.emit_interaction();
+            }
+            Err(msg) => {
+                // 关注回复与期望不一致：回滚乐观状态并提示中文原因。
+                self.rollback_write_context(ctx);
+                let _ = self.evt_tx.send(CoreEvent::Error(msg));
+            }
+        }
     }
 
-    /// 写失败/验证未完成时的状态回滚（Task 5/7/8 在此发送回滚事件）。
+    /// 写失败/验证未完成/Unconfirmed/账号切换时的互动状态回滚。
     fn rollback_write_context(&mut self, ctx: &WriteContext) {
-        let _ = ctx;
+        let before = match ctx {
+            WriteContext::Like { before, .. }
+            | WriteContext::Collect { before, .. }
+            | WriteContext::Follow { before, .. } => before,
+            _ => return,
+        };
+        let Some(mut current) = self.interaction.clone() else {
+            return;
+        };
+        if rollback_interaction(&mut current, before) {
+            self.interaction = Some(current);
+            self.emit_interaction();
+        }
     }
 
     // --- 账号命令 -----------------------------------------------------------
+
+    // --- 互动命令（点赞 / 收藏 / 关注 / 评论开关）---------------------------
+
+    /// 当前视频互动是否可操作：有当前视频且字段未缺失。
+    fn interaction_before(&mut self) -> Option<InteractionSnapshot> {
+        let before = self.interaction.clone()?;
+        if before.aweme_id.trim().is_empty() {
+            return None;
+        }
+        if !self.has_login() {
+            // 未登录：提示打开账号菜单，不改变状态、不提交写请求。
+            let _ = self
+                .evt_tx
+                .send(CoreEvent::Error(MSG_INTERACTION_NEED_LOGIN.to_string()));
+            return None;
+        }
+        Some(before)
+    }
+
+    fn cmd_toggle_like(&mut self) {
+        let Some(before) = self.interaction_before() else {
+            return;
+        };
+        let (next, desired) = optimistic_interaction(&before, InteractionToggle::Like);
+        self.interaction = Some(next);
+        self.emit_interaction();
+        let ctx = WriteContext::Like {
+            aweme_id: before.aweme_id.clone(),
+            desired,
+            before: before.clone(),
+        };
+        let request = like_request(&before.aweme_id, desired);
+        self.submit_write(ctx, request);
+    }
+
+    fn cmd_toggle_collect(&mut self) {
+        let Some(before) = self.interaction_before() else {
+            return;
+        };
+        let Some(meta) = self.interaction_meta.clone() else {
+            return;
+        };
+        let (next, desired) = optimistic_interaction(&before, InteractionToggle::Collect);
+        self.interaction = Some(next);
+        self.emit_interaction();
+        let ctx = WriteContext::Collect {
+            aweme_id: before.aweme_id.clone(),
+            aweme_type: meta.aweme_type,
+            desired,
+            before: before.clone(),
+        };
+        let request = collect_request(&before.aweme_id, meta.aweme_type, desired);
+        self.submit_write(ctx, request);
+    }
+
+    fn cmd_toggle_follow(&mut self) {
+        let Some(before) = self.interaction_before() else {
+            return;
+        };
+        let Some(meta) = self.interaction_meta.clone() else {
+            return;
+        };
+        if meta.author_uid.trim().is_empty() {
+            // 作者 UID 缺失：忽略（UI 同时禁用关注按钮）。
+            return;
+        }
+        let (next, desired) = optimistic_interaction(&before, InteractionToggle::Follow);
+        self.interaction = Some(next);
+        self.emit_interaction();
+        let ctx = WriteContext::Follow {
+            aweme_id: before.aweme_id.clone(),
+            author_uid: meta.author_uid.clone(),
+            desired,
+            before: before.clone(),
+        };
+        let request = follow_request(&meta.author_uid, desired);
+        self.submit_write(ctx, request);
+    }
 
     fn cmd_open_login(&mut self, add_account: bool) {
         if self.login_busy {
@@ -2980,6 +3280,11 @@ impl CoreState {
             UiCommand::SwitchAccount { session } => self.cmd_switch_account(&session),
             UiCommand::RemoveAccount { session } => self.cmd_remove_account(&session),
             UiCommand::Logout => self.cmd_logout(),
+            UiCommand::ToggleLike => self.cmd_toggle_like(),
+            UiCommand::ToggleCollect => self.cmd_toggle_collect(),
+            UiCommand::ToggleFollow => self.cmd_toggle_follow(),
+            UiCommand::OpenComments => self.comments_open = true,
+            UiCommand::CloseComments => self.comments_open = false,
             UiCommand::Shutdown => return true,
         }
         false
@@ -3288,6 +3593,7 @@ impl CoreState {
             Ok(player) => {
                 let now = Instant::now();
                 let duration_ms = item.duration_ms;
+                let interaction_item = item.clone();
                 self.current = Some(CurrentPlayback {
                     item,
                     player,
@@ -3304,6 +3610,7 @@ impl CoreState {
                 if let Some(i) = idx {
                     self.current_index = Some(i);
                 }
+                self.begin_interaction(&interaction_item);
                 self.playing = true;
                 self.ended = false;
                 self.exhaustion_notified = false;
@@ -3411,6 +3718,7 @@ impl CoreState {
         } else {
             item.duration_ms
         };
+        let operation_item = item.clone();
         let cur = CurrentPlayback {
             item,
             player,
@@ -3442,6 +3750,7 @@ impl CoreState {
         );
         self.current = Some(cur);
         self.current_index = Some(idx);
+        self.begin_interaction(&operation_item);
         self.playing = true;
         self.ended = false;
         self.exhaustion_notified = false;
@@ -4274,6 +4583,8 @@ mod tests {
             desc: String::new(),
             author: String::new(),
             author_avatar: String::new(),
+            author_uid: format!("uid-{id}"),
+            author_sec_uid: String::new(),
             cover: String::new(),
             play_url: if is_live {
                 String::new()
@@ -4290,6 +4601,10 @@ mod tests {
             commerce,
             likes: 0,
             comments: 0,
+            aweme_type: 0,
+            follow_status: 0,
+            liked: false,
+            saved: false,
         }
     }
 
@@ -4858,6 +5173,244 @@ mod tests {
                 cancel_pending: true,
                 bump_generation: false,
             }
+        );
+    }
+
+    fn snap(
+        aweme_id: &str,
+        liked: bool,
+        saved: bool,
+        follow_status: i64,
+        like_count: i64,
+    ) -> InteractionSnapshot {
+        InteractionSnapshot {
+            aweme_id: aweme_id.to_string(),
+            liked,
+            saved,
+            follow_status,
+            like_count,
+        }
+    }
+
+    fn follow_reply(status: i64) -> WriteReply {
+        WriteReply {
+            http: 200,
+            code: Some(0),
+            text: format!("{{\"status_code\":0,\"follow_status\":{status}}}"),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn optimistic_interaction_toggles_like_collect_follow() {
+        // 点赞：false→true 计数 +1；再点 true→false 计数 -1。
+        let before = snap("v1", false, false, 0, 10);
+        let (next, desired) = optimistic_interaction(&before, InteractionToggle::Like);
+        assert!(desired);
+        assert_eq!(next, snap("v1", true, false, 0, 11));
+        let (back, desired) = optimistic_interaction(&next, InteractionToggle::Like);
+        assert!(!desired);
+        assert_eq!(back, before);
+
+        // 计数为 0 时取消点赞不低于 0。
+        let zero = snap("v1", true, false, 0, 0);
+        let (next, desired) = optimistic_interaction(&zero, InteractionToggle::Like);
+        assert!(!desired);
+        assert_eq!(next.like_count, 0);
+
+        // 收藏：saved 取反，其它字段不变。
+        let (next, desired) = optimistic_interaction(&before, InteractionToggle::Collect);
+        assert!(desired);
+        assert_eq!(next, snap("v1", false, true, 0, 10));
+        let (back, desired) = optimistic_interaction(&next, InteractionToggle::Collect);
+        assert!(!desired);
+        assert_eq!(back, before);
+
+        // 关注：0→关注(1)，1→取消(0)，2（互关）→取消(0)。
+        let (next, desired) = optimistic_interaction(&before, InteractionToggle::Follow);
+        assert!(desired);
+        assert_eq!(next.follow_status, 1);
+        let followed = next;
+        let (next, desired) = optimistic_interaction(&followed, InteractionToggle::Follow);
+        assert!(!desired);
+        assert_eq!(next.follow_status, 0);
+        let mutual = snap("v1", false, false, 2, 10);
+        let (next, desired) = optimistic_interaction(&mutual, InteractionToggle::Follow);
+        assert!(!desired);
+        assert_eq!(next.follow_status, 0);
+    }
+
+    #[test]
+    fn apply_interaction_success_like_and_collect() {
+        let before = snap("v1", false, false, 0, 10);
+        let reply = WriteReply::default();
+
+        // 点赞成功：保持 liked=desired，计数按 before 调整（即使当前被回滚也不重复加）。
+        let mut current = snap("v1", true, false, 0, 11);
+        let ctx = WriteContext::Like {
+            aweme_id: "v1".into(),
+            desired: true,
+            before: before.clone(),
+        };
+        assert_eq!(
+            apply_interaction_success(&mut current, &ctx, &reply),
+            Ok(())
+        );
+        assert_eq!(current, snap("v1", true, false, 0, 11));
+        // 取消点赞成功。
+        let mut current = snap("v1", false, false, 0, 10);
+        let ctx = WriteContext::Like {
+            aweme_id: "v1".into(),
+            desired: false,
+            before: snap("v1", true, false, 0, 11),
+        };
+        assert_eq!(
+            apply_interaction_success(&mut current, &ctx, &reply),
+            Ok(())
+        );
+        assert_eq!(current, snap("v1", false, false, 0, 10));
+
+        // 收藏成功。
+        let mut current = snap("v1", false, true, 0, 10);
+        let ctx = WriteContext::Collect {
+            aweme_id: "v1".into(),
+            aweme_type: 68,
+            desired: true,
+            before: before.clone(),
+        };
+        assert_eq!(
+            apply_interaction_success(&mut current, &ctx, &reply),
+            Ok(())
+        );
+        assert!(current.saved);
+
+        // 非当前视频的写成功不覆盖当前快照。
+        let mut current = snap("v2", false, false, 0, 5);
+        let ctx = WriteContext::Like {
+            aweme_id: "v1".into(),
+            desired: true,
+            before: before.clone(),
+        };
+        assert_eq!(
+            apply_interaction_success(&mut current, &ctx, &reply),
+            Ok(())
+        );
+        assert_eq!(current, snap("v2", false, false, 0, 5));
+    }
+
+    #[test]
+    fn apply_interaction_success_follow_validates_reply_and_rolls_back_on_mismatch() {
+        let before = snap("v1", false, false, 0, 10);
+        let ctx = WriteContext::Follow {
+            aweme_id: "v1".into(),
+            author_uid: "u1".into(),
+            desired: true,
+            before: before.clone(),
+        };
+
+        // 期望关注：回复 follow_status=2（互关）合法。
+        let mut current = snap("v1", false, false, 1, 10);
+        assert_eq!(
+            apply_interaction_success(&mut current, &ctx, &follow_reply(2)),
+            Ok(())
+        );
+        assert_eq!(current.follow_status, 2);
+
+        // 期望关注但回复 follow_status=0：校验失败 → 回滚 before。
+        let mut current = snap("v1", false, false, 1, 10);
+        let err = apply_interaction_success(&mut current, &ctx, &follow_reply(0)).unwrap_err();
+        assert_eq!(err, "抖音未更新关注状态");
+        assert!(rollback_interaction(&mut current, &before));
+        assert_eq!(current, before);
+
+        // 非法/缺失 follow_status 均校验失败。
+        let mut current = snap("v1", false, false, 1, 10);
+        assert!(apply_interaction_success(&mut current, &ctx, &follow_reply(9)).is_err());
+        let empty_reply = WriteReply {
+            http: 200,
+            code: Some(0),
+            text: "{\"status_code\":0}".into(),
+            ..Default::default()
+        };
+        assert!(apply_interaction_success(&mut current, &ctx, &empty_reply).is_err());
+        let bad_json = WriteReply {
+            http: 200,
+            code: Some(0),
+            text: "not json".into(),
+            ..Default::default()
+        };
+        assert!(apply_interaction_success(&mut current, &ctx, &bad_json).is_err());
+
+        // 期望取消关注：回复 0 成功，回复 1 失败。
+        let unfollow = WriteContext::Follow {
+            aweme_id: "v1".into(),
+            author_uid: "u1".into(),
+            desired: false,
+            before: snap("v1", false, false, 1, 10),
+        };
+        let mut current = snap("v1", false, false, 0, 10);
+        assert_eq!(
+            apply_interaction_success(&mut current, &unfollow, &follow_reply(0)),
+            Ok(())
+        );
+        assert_eq!(current.follow_status, 0);
+        let mut current = snap("v1", false, false, 0, 10);
+        assert!(apply_interaction_success(&mut current, &unfollow, &follow_reply(1)).is_err());
+    }
+
+    #[test]
+    fn rollback_restores_before_and_ignores_other_video() {
+        let before = snap("v1", false, false, 0, 10);
+        let mut current = snap("v1", true, true, 1, 11);
+        assert!(rollback_interaction(&mut current, &before));
+        assert_eq!(current, before);
+
+        // 已切换视频：不回滚当前快照。
+        let mut other = snap("v2", true, false, 1, 3);
+        assert!(!rollback_interaction(&mut other, &before));
+        assert_eq!(other, snap("v2", true, false, 1, 3));
+
+        // Unconfirmed 视为失败（不改状态、不乐观成功），由回滚路径恢复 before。
+        let unconfirmed =
+            WriteFailure::Unconfirmed(crate::write::MSG_WRITE_UNCONFIRMED.to_string());
+        let msg = crate::verify::write_failure_message(&unconfirmed);
+        assert_eq!(msg, crate::write::MSG_WRITE_UNCONFIRMED);
+        let mut current = snap("v1", true, false, 0, 11);
+        assert!(rollback_interaction(&mut current, &before));
+        assert_eq!(current, before);
+    }
+
+    #[test]
+    fn interaction_need_login_message_is_chinese_and_mentions_account_menu() {
+        assert!(MSG_INTERACTION_NEED_LOGIN.contains("请先登录"));
+        assert!(MSG_INTERACTION_NEED_LOGIN.contains("账号菜单"));
+        assert!(!MSG_INTERACTION_NEED_LOGIN.contains("http"));
+        assert!(!MSG_INTERACTION_NEED_LOGIN
+            .to_ascii_lowercase()
+            .contains("cookie="));
+    }
+
+    #[test]
+    fn interaction_for_item_resets_on_switch_and_preserves_same_video() {
+        let mut first = item("v1", false, false);
+        first.likes = 7;
+        first.liked = true;
+        first.saved = false;
+        first.follow_status = 2;
+
+        let init = interaction_for_item(None, &first);
+        assert_eq!(init, snap("v1", true, false, 2, 7));
+
+        // 同一视频（清晰度切换/详情重试）：保留当前会话状态，不被 FeedItem 旧值覆盖。
+        let session = snap("v1", false, true, 0, 6);
+        assert_eq!(interaction_for_item(Some(&session), &first), session);
+
+        // 切换视频：按新条目重新初始化。
+        let mut second = item("v2", false, false);
+        second.likes = 3;
+        assert_eq!(
+            interaction_for_item(Some(&session), &second),
+            snap("v2", false, false, 0, 3)
         );
     }
 }

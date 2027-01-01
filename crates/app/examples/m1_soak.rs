@@ -301,6 +301,7 @@ fn run() -> Result<bool, String> {
                 | CoreEvent::VerifyRequired { .. }
                 | CoreEvent::VerifyState { .. }
                 | CoreEvent::ReadData { .. }
+                | CoreEvent::Interaction(_)
                 | CoreEvent::PlaybackState { .. } => {}
             },
             Err(RecvTimeoutError::Timeout) => {}

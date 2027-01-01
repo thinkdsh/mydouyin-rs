@@ -12,3 +12,4 @@ pub mod feed;
 pub mod http;
 pub mod sign;
 pub mod web;
+pub mod write_ops;

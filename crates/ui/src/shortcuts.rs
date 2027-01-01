@@ -3,7 +3,7 @@
 //! 纯函数实现，便于离线单测；UI 在每帧事件循环中调用 [`action_for`]。
 //! 文本输入聚焦（`wants_keyboard_input == true`）时一律返回 `None`，
 //! 带 Ctrl/Alt/Cmd 的组合键也不触发播放动作，避免与系统/输入法快捷键冲突。
-//! `Z`/`C`/`X` 预留给 M2，不在此映射。
+//! M2 互动快捷键：`Z` 点赞、`C` 收藏、`X` 评论开关。
 
 use eframe::egui::{Key, Modifiers};
 
@@ -18,6 +18,12 @@ pub enum ShortcutAction {
     ToggleFullscreen,
     /// 退出全屏 / 关闭面板 / 退出清屏。
     Escape,
+    /// 点赞 / 取消点赞（Z）。
+    ToggleLike,
+    /// 收藏 / 取消收藏（C）。
+    ToggleCollect,
+    /// 打开/关闭评论（X，Task 6 渲染评论面板）。
+    ToggleComments,
 }
 
 /// 将一次按键按下映射为播放动作。
@@ -41,6 +47,9 @@ pub fn action_for(
         Key::M => Some(ShortcutAction::ToggleMute),
         Key::F => Some(ShortcutAction::ToggleFullscreen),
         Key::Escape => Some(ShortcutAction::Escape),
+        Key::Z => Some(ShortcutAction::ToggleLike),
+        Key::C => Some(ShortcutAction::ToggleCollect),
+        Key::X => Some(ShortcutAction::ToggleComments),
         _ => None,
     }
 }
@@ -67,6 +76,9 @@ mod tests {
         assert_eq!(action(Key::M), Some(ShortcutAction::ToggleMute));
         assert_eq!(action(Key::F), Some(ShortcutAction::ToggleFullscreen));
         assert_eq!(action(Key::Escape), Some(ShortcutAction::Escape));
+        assert_eq!(action(Key::Z), Some(ShortcutAction::ToggleLike));
+        assert_eq!(action(Key::C), Some(ShortcutAction::ToggleCollect));
+        assert_eq!(action(Key::X), Some(ShortcutAction::ToggleComments));
     }
 
     #[test]
@@ -84,6 +96,9 @@ mod tests {
             Key::M,
             Key::F,
             Key::Escape,
+            Key::Z,
+            Key::C,
+            Key::X,
         ] {
             assert_eq!(action_for(key, Modifiers::NONE, true), None, "{key:?}");
         }
@@ -103,6 +118,9 @@ mod tests {
         assert_eq!(action_for(Key::W, ctrl, false), None);
         assert_eq!(action_for(Key::Space, ctrl, false), None);
         assert_eq!(action_for(Key::D, alt, false), None);
+        assert_eq!(action_for(Key::Z, ctrl, false), None);
+        assert_eq!(action_for(Key::C, alt, false), None);
+        assert_eq!(action_for(Key::X, ctrl, false), None);
         // 仅 Shift 不影响播放快捷键。
         let shift = Modifiers {
             shift: true,
@@ -115,18 +133,21 @@ mod tests {
     }
 
     #[test]
-    fn reserved_and_unrelated_keys_are_unmapped() {
-        // Z/C/X 预留给 M2。
-        for key in [
-            Key::Z,
-            Key::C,
-            Key::X,
-            Key::Q,
-            Key::Enter,
-            Key::Tab,
-            Key::Num1,
-        ] {
+    fn unrelated_keys_are_unmapped() {
+        for key in [Key::Q, Key::Enter, Key::Tab, Key::Num1] {
             assert_eq!(action(key), None, "{key:?}");
+        }
+    }
+
+    #[test]
+    fn interaction_shortcuts_respect_typing_focus() {
+        // 输入焦点下 Z/C/X 不触发互动。
+        for key in [Key::Z, Key::C, Key::X] {
+            assert_eq!(action_for(key, Modifiers::NONE, true), None, "{key:?}");
+            assert!(
+                action_for(key, Modifiers::NONE, false).is_some(),
+                "{key:?} must map when not typing"
+            );
         }
     }
 }

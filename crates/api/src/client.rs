@@ -88,13 +88,15 @@ pub fn build_signed_query(
     body: &str,
 ) -> String {
     let mut q = String::from(BASE_QUERY);
-    let fp = cookie_value(cookie_header, "verifyFp").unwrap_or_else(|| {
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0);
-        gen_verify_fp(now_ms)
-    });
+    let fp = cookie_value(cookie_header, "verifyFp")
+        .or_else(|| cookie_value(cookie_header, "s_v_web_id"))
+        .unwrap_or_else(|| {
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            gen_verify_fp(now_ms)
+        });
     q.push_str("&verifyFp=");
     q.push_str(&query_escape(&fp));
     q.push_str("&fp=");
@@ -261,6 +263,33 @@ mod tests {
         );
         assert!(q.contains("verifyFp=verify_fixed&fp=verify_fixed"));
         assert!(q.contains("&msToken=TOK123&a_bogus="));
+    }
+
+    #[test]
+    fn s_v_web_id_cookie_is_used_as_verify_fp_when_verifyfp_absent() {
+        let mut signer =
+            Signer::with_browser_info(UA, "1920|947|1920|1032|1920|1032|1920|1080|Win32");
+        let q = build_signed_query(
+            "",
+            "msToken=TOK; s_v_web_id=verify_from_sv_web; sessionid=s",
+            &mut signer,
+            "",
+        );
+        assert!(q.contains("verifyFp=verify_from_sv_web&fp=verify_from_sv_web"));
+    }
+
+    #[test]
+    fn verifyfp_cookie_takes_precedence_over_s_v_web_id() {
+        let mut signer =
+            Signer::with_browser_info(UA, "1920|947|1920|1032|1920|1032|1920|1080|Win32");
+        let q = build_signed_query(
+            "",
+            "verifyFp=verify_one; s_v_web_id=verify_two",
+            &mut signer,
+            "",
+        );
+        assert!(q.contains("verifyFp=verify_one&fp=verify_one"));
+        assert!(!q.contains("verify_two"));
     }
 
     #[test]

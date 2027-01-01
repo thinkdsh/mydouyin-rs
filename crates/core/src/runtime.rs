@@ -14,13 +14,18 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use mydouyin_api::auth::SelfProfile;
 use mydouyin_api::client::DouyinClient;
 use mydouyin_api::feed::{parse_feed, FeedItem, FEED_PATH};
-use mydouyin_api::http::DEFAULT_PROFILE;
+use mydouyin_api::http::{ApiError, DEFAULT_PROFILE};
 use mydouyin_media::mf::VideoFrame;
 use mydouyin_media::player::{Player, PlayerCommand, PlayerEvent, PlayerMeta, PlayerOptions};
 use mydouyin_media::proxy::MediaProxy;
+use mydouyin_web::login::login_interactive;
+use mydouyin_web::WebError;
 
+use crate::accounts::{Account, AccountStore, Accounts};
+use crate::cookies::{self, Cookie};
 use crate::history::{resume_position_ms, HistoryEntry, HistoryStore};
 use crate::settings::Settings;
 
@@ -43,6 +48,37 @@ const REFERER: &str = "https://www.douyin.com/";
 const SETTINGS_FILE: &str = "settings.json";
 const HISTORY_FILE: &str = "history.db";
 const META_TIMEOUT_POLL: Duration = Duration::from_millis(50);
+/// 登录成功提示文案（UI 据此识别导入/扫码成功并关闭导入弹窗）。
+pub const LOGIN_SUCCESS_MESSAGE: &str = "登录成功";
+const MSG_LOGIN_QR_BUSY: &str = "请在弹出的登录窗口扫码登录";
+const MSG_IMPORT_BUSY: &str = "正在验证 Cookie…";
+const MSG_LOGIN_INVALID: &str = "Cookie 无效或已过期，请确认已在浏览器登录抖音后重新复制";
+const MSG_CHECK_FAILED: &str = "验证 Cookie 失败，请检查网络后重试";
+const MSG_STARTUP_INVALID: &str = "登录已失效，请重新登录或导入 Cookie";
+const MSG_SESSION_HINT: &str = "登录状态可能已失效，请重新登录或导入 Cookie";
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// 供 UI 展示的账号视图（不含 Cookie 等敏感值）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountView {
+    pub session: String,
+    pub uid: String,
+    pub sec_uid: String,
+    pub name: String,
+    pub avatar: String,
+}
+
+impl From<&Account> for AccountView {
+    fn from(a: &Account) -> Self {
+        Self {
+            session: a.session.clone(),
+            uid: a.uid.clone(),
+            sec_uid: a.sec_uid.clone(),
+            name: a.name.clone(),
+            avatar: a.avatar.clone(),
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum UiCommand {
@@ -65,12 +101,35 @@ pub enum UiCommand {
     RemoveHistory(String),
     ClearHistory,
     ReloadFeed,
+    /// 打开扫码登录窗口；`add_account=true` 始终新建账号会话。
+    OpenLogin {
+        add_account: bool,
+    },
+    /// 提交粘贴的 Cookie 内容并在后台校验后保存。
+    SubmitCookieImport {
+        raw: String,
+    },
+    SwitchAccount {
+        session: String,
+    },
+    RemoveAccount {
+        session: String,
+    },
+    Logout,
     Shutdown,
 }
 
 pub enum CoreEvent {
     Settings(Settings),
     History(Vec<HistoryEntry>),
+    Accounts {
+        current: Option<AccountView>,
+        list: Vec<AccountView>,
+    },
+    LoginState {
+        busy: bool,
+        message: Option<String>,
+    },
     VideoStarted {
         id: String,
         desc: String,
@@ -306,6 +365,91 @@ pub fn auto_fetch_allowed(
     }
 }
 
+fn effective_sec_uid(uid: &str, sec_uid: &str) -> String {
+    if sec_uid.trim().is_empty() {
+        uid.trim().to_string()
+    } else {
+        sec_uid.to_string()
+    }
+}
+
+/// 登录成功时的账号状态更新（纯逻辑）：设置当前会话，构造账号并去重同身份旧会话。
+pub fn apply_login_success(
+    accounts: &Accounts,
+    session: &str,
+    uid: &str,
+    sec_uid: &str,
+    name: &str,
+    avatar: &str,
+) -> (Accounts, Vec<String>) {
+    let mut next = accounts.clone();
+    let account = Account {
+        session: session.to_string(),
+        uid: uid.to_string(),
+        sec_uid: effective_sec_uid(uid, sec_uid),
+        name: name.to_string(),
+        avatar: avatar.to_string(),
+    };
+    let dropped = next.remember(account);
+    next.current = session.to_string();
+    (next.valid(), dropped)
+}
+
+/// Cookie 导入/登录匹配现有账号：优先按 sec_uid，缺失时按 uid。
+pub fn matching_account_session(accounts: &Accounts, uid: &str, sec_uid: &str) -> Option<String> {
+    accounts
+        .list
+        .iter()
+        .find(|a| {
+            if !sec_uid.trim().is_empty() && !a.sec_uid.trim().is_empty() {
+                a.sec_uid == sec_uid
+            } else {
+                !uid.trim().is_empty() && a.uid == uid
+            }
+        })
+        .map(|a| a.session.clone())
+}
+
+/// OpenLogin 的目标会话：add_account 或当前账号不存在时新建，否则复用当前会话。
+fn login_target_session(accounts: &Accounts, add_account: bool) -> String {
+    if !add_account && accounts.index_of(&accounts.current).is_some() {
+        accounts.current.clone()
+    } else {
+        accounts.new_session()
+    }
+}
+
+fn is_auth_expired_api_error(e: &ApiError) -> bool {
+    matches!(
+        e,
+        ApiError::Verify { .. } | ApiError::Empty { .. } | ApiError::StatusCode { code: 8, .. }
+    )
+}
+
+fn cookies_from_pairs(pairs: &[(String, String)]) -> Vec<Cookie> {
+    pairs
+        .iter()
+        .filter(|(name, _)| !name.trim().is_empty())
+        .map(|(name, value)| Cookie {
+            name: name.clone(),
+            value: value.clone(),
+            domain: ".douyin.com".into(),
+            path: "/".into(),
+            expires: 0,
+            secure: false,
+            http_only: false,
+        })
+        .collect()
+}
+
+fn login_error_message(e: &WebError) -> String {
+    match e {
+        WebError::Timeout => "登录超时，请重试".to_string(),
+        WebError::Closed => "登录窗口已关闭".to_string(),
+        _ => "登录失败，请重试".to_string(),
+    }
+}
+
 fn quality_names(item: &FeedItem) -> Vec<String> {
     let mut seen = HashSet::new();
     item.qualities
@@ -401,9 +545,45 @@ fn save_progress(
 // 运行时内部状态
 // ---------------------------------------------------------------------------
 
-type FeedRx = Receiver<Result<Vec<FeedItem>, String>>;
-type DetailRx = Receiver<(String, Result<FeedItem, String>)>;
+type FeedRx = Receiver<(Result<Vec<FeedItem>, String>, bool)>;
+type DetailRx = Receiver<(String, Result<FeedItem, String>, bool)>;
 type WarmRx = Receiver<Result<WarmSlot, String>>;
+type AccountTaskRx = Receiver<AccountTask>;
+type StartupRx = Receiver<(String, StartupOutcome)>;
+
+struct LoginPayload {
+    uid: String,
+    sec_uid: String,
+    name: String,
+    avatar: String,
+    cookies: Vec<Cookie>,
+}
+
+enum ImportResult {
+    Valid {
+        profile: SelfProfile,
+        cookies: Vec<Cookie>,
+    },
+    Invalid,
+    ParseError(String),
+    CheckFailed,
+}
+
+enum AccountTask {
+    Login {
+        session: String,
+        result: Result<LoginPayload, String>,
+    },
+    Import {
+        result: ImportResult,
+    },
+}
+
+enum StartupOutcome {
+    Valid(SelfProfile),
+    Invalid,
+    Inconclusive,
+}
 
 #[derive(Debug, Clone)]
 enum DetailKind {
@@ -476,6 +656,15 @@ struct CoreState {
     /// 播放导航代次：每开始一次新的选片（Next/Prev/PlayHistory/ReloadFeed）递增，
     /// 用于丢弃过期的异步详情结果。
     nav_gen: u64,
+    /// 账号存储与当前账号状态。
+    account_store: AccountStore,
+    accounts: Accounts,
+    logged_in_profile: Option<AccountView>,
+    login_busy: bool,
+    /// 当前账号 Cookie 请求头快照（无账号为 `None`），供抓取线程克隆使用。
+    api_cookie_snapshot: Option<String>,
+    account_rx: Option<AccountTaskRx>,
+    startup_rx: Option<StartupRx>,
 }
 
 impl CoreState {
@@ -487,6 +676,18 @@ impl CoreState {
         evt_tx: Sender<CoreEvent>,
         cmd_rx: Receiver<UiCommand>,
     ) -> Self {
+        let account_store = AccountStore::new(config_dir.clone());
+        let accounts = account_store.load_accounts();
+        let logged_in_profile = accounts
+            .list
+            .iter()
+            .find(|a| a.session == accounts.current)
+            .map(AccountView::from);
+        let api_cookie_snapshot = if accounts.current.is_empty() {
+            None
+        } else {
+            account_store.cookie_header(&accounts.current)
+        };
         Self {
             config_dir,
             settings,
@@ -519,6 +720,13 @@ impl CoreState {
             ended: false,
             pending_switch: None,
             nav_gen: 0,
+            account_store,
+            accounts,
+            logged_in_profile,
+            login_busy: false,
+            api_cookie_snapshot,
+            account_rx: None,
+            startup_rx: None,
         }
     }
 
@@ -553,6 +761,379 @@ impl CoreState {
     fn emit_history(&self) {
         let recent = self.history.recent(HISTORY_LIMIT).unwrap_or_default();
         let _ = self.evt_tx.send(CoreEvent::History(recent));
+    }
+
+    fn emit_accounts(&self) {
+        let list = self.accounts.list.iter().map(AccountView::from).collect();
+        let _ = self.evt_tx.send(CoreEvent::Accounts {
+            current: self.logged_in_profile.clone(),
+            list,
+        });
+    }
+
+    fn sync_logged_in_profile(&mut self) {
+        self.logged_in_profile = self
+            .accounts
+            .list
+            .iter()
+            .find(|a| a.session == self.accounts.current)
+            .map(AccountView::from);
+    }
+
+    fn refresh_cookie_snapshot(&mut self) {
+        self.api_cookie_snapshot = if self.accounts.current.is_empty() {
+            None
+        } else {
+            self.account_store.cookie_header(&self.accounts.current)
+        };
+    }
+
+    fn set_login_state(&mut self, busy: bool, message: Option<String>) {
+        self.login_busy = busy;
+        let _ = self.evt_tx.send(CoreEvent::LoginState { busy, message });
+    }
+
+    /// 带 Cookie 的读取请求失败时提示重登（不改变内部登录状态）。
+    fn send_login_hint(&self, message: &str) {
+        if !self.login_busy {
+            let _ = self.evt_tx.send(CoreEvent::LoginState {
+                busy: false,
+                message: Some(message.to_string()),
+            });
+        }
+    }
+
+    // --- 账号命令 -----------------------------------------------------------
+
+    fn cmd_open_login(&mut self, add_account: bool) {
+        if self.login_busy {
+            return;
+        }
+        let session = login_target_session(&self.accounts, add_account);
+        self.set_login_state(true, Some(MSG_LOGIN_QR_BUSY.to_string()));
+        let store = self.account_store.clone();
+        let session_thread = session.clone();
+        let (tx, rx) = mpsc::channel::<AccountTask>();
+        let spawned = thread::Builder::new()
+            .name("mydouyin-login".to_string())
+            .spawn(move || {
+                let result = login_interactive(&store.webview_dir(&session_thread), LOGIN_TIMEOUT)
+                    .map(|res| LoginPayload {
+                        uid: res.uid,
+                        sec_uid: res.sec_uid,
+                        name: res.nickname,
+                        avatar: res.avatar,
+                        cookies: cookies_from_pairs(&res.cookies),
+                    })
+                    .map_err(|e| login_error_message(&e));
+                let _ = tx.send(AccountTask::Login {
+                    session: session_thread,
+                    result,
+                });
+            });
+        match spawned {
+            Ok(_) => self.account_rx = Some(rx),
+            Err(_) => self.set_login_state(false, Some("登录窗口启动失败，请重试".to_string())),
+        }
+    }
+
+    fn cmd_submit_cookie_import(&mut self, raw: String) {
+        if self.login_busy {
+            return;
+        }
+        self.set_login_state(true, Some(MSG_IMPORT_BUSY.to_string()));
+        let cfg = self.config_dir.clone();
+        let (tx, rx) = mpsc::channel::<AccountTask>();
+        let spawned = thread::Builder::new()
+            .name("mydouyin-cookie-import".to_string())
+            .spawn(move || {
+                let result = match cookies::parse_import(&raw) {
+                    Err(e) => ImportResult::ParseError(e.to_string()),
+                    Ok(cs) => {
+                        let header = cookies::cookie_header(&cs);
+                        let mut client = DouyinClient::new(DEFAULT_PROFILE, cfg);
+                        match client.check_login(&header) {
+                            Ok(Some(profile)) => ImportResult::Valid {
+                                profile,
+                                cookies: cs,
+                            },
+                            Ok(None) => ImportResult::Invalid,
+                            Err(_) => ImportResult::CheckFailed,
+                        }
+                    }
+                };
+                let _ = tx.send(AccountTask::Import { result });
+            });
+        match spawned {
+            Ok(_) => self.account_rx = Some(rx),
+            Err(_) => self.set_login_state(false, Some("导入失败，请稍后重试".to_string())),
+        }
+    }
+
+    fn cmd_switch_account(&mut self, session: &str) {
+        if self.login_busy || self.accounts.index_of(session).is_none() {
+            return;
+        }
+        let mut updated = self.accounts.clone();
+        match self.account_store.switch(&mut updated, session) {
+            Ok(()) => {
+                self.accounts = updated;
+                self.sync_logged_in_profile();
+                self.refresh_cookie_snapshot();
+                self.emit_accounts();
+                self.cmd_reload_feed();
+            }
+            Err(e) => {
+                let _ = self
+                    .evt_tx
+                    .send(CoreEvent::Error(format!("切换账号失败: {e}")));
+            }
+        }
+    }
+
+    fn cmd_remove_account(&mut self, session: &str) {
+        if self.login_busy || self.accounts.index_of(session).is_none() {
+            return;
+        }
+        let changed_current = self.accounts.current == session;
+        let mut updated = self.accounts.clone();
+        match self.account_store.remove(&mut updated, session) {
+            Ok(_) => {
+                self.accounts = updated;
+                self.sync_logged_in_profile();
+                self.refresh_cookie_snapshot();
+                self.emit_accounts();
+                if changed_current {
+                    self.cmd_reload_feed();
+                }
+            }
+            Err(e) => {
+                let _ = self
+                    .evt_tx
+                    .send(CoreEvent::Error(format!("删除账号失败: {e}")));
+            }
+        }
+    }
+
+    fn cmd_logout(&mut self) {
+        if self.login_busy {
+            return;
+        }
+        let mut updated = self.accounts.clone();
+        match self.account_store.logout(&mut updated) {
+            Ok(()) => {
+                self.accounts = updated;
+                self.sync_logged_in_profile();
+                self.refresh_cookie_snapshot();
+                self.emit_accounts();
+                self.cmd_reload_feed();
+            }
+            Err(e) => {
+                let _ = self
+                    .evt_tx
+                    .send(CoreEvent::Error(format!("退出登录失败: {e}")));
+            }
+        }
+    }
+
+    fn finish_account_login(
+        &mut self,
+        session: String,
+        profile: &SelfProfile,
+        cookies: &[Cookie],
+        invalid_msg: &str,
+    ) {
+        if profile.uid.trim().is_empty() || !cookies::logged_in(cookies) {
+            self.set_login_state(false, Some(invalid_msg.to_string()));
+            return;
+        }
+        let mut updated = self.accounts.clone();
+        let account = Account {
+            session: session.clone(),
+            uid: profile.uid.clone(),
+            sec_uid: effective_sec_uid(&profile.uid, &profile.sec_uid),
+            name: profile.nickname.clone(),
+            avatar: profile.avatar.clone(),
+        };
+        match self.account_store.upsert(&mut updated, account, cookies) {
+            Ok(_dropped) => {
+                self.accounts = updated;
+                self.sync_logged_in_profile();
+                self.refresh_cookie_snapshot();
+                self.emit_accounts();
+                self.set_login_state(false, Some(LOGIN_SUCCESS_MESSAGE.to_string()));
+                self.cmd_reload_feed();
+            }
+            Err(e) => {
+                self.set_login_state(false, Some(format!("保存账号失败: {e}")));
+            }
+        }
+    }
+
+    fn handle_import_result(&mut self, result: ImportResult) {
+        match result {
+            ImportResult::Valid { profile, cookies } => {
+                if profile.uid.trim().is_empty() || !cookies::logged_in(&cookies) {
+                    self.set_login_state(false, Some(MSG_LOGIN_INVALID.to_string()));
+                    return;
+                }
+                let session =
+                    matching_account_session(&self.accounts, &profile.uid, &profile.sec_uid)
+                        .unwrap_or_else(|| self.accounts.new_session());
+                self.finish_account_login(session, &profile, &cookies, MSG_LOGIN_INVALID);
+            }
+            ImportResult::Invalid => {
+                self.set_login_state(false, Some(MSG_LOGIN_INVALID.to_string()));
+            }
+            ImportResult::ParseError(msg) => {
+                self.set_login_state(false, Some(msg));
+            }
+            ImportResult::CheckFailed => {
+                self.set_login_state(false, Some(MSG_CHECK_FAILED.to_string()));
+            }
+        }
+    }
+
+    fn handle_account_task(&mut self, task: AccountTask) {
+        match task {
+            AccountTask::Login { session, result } => match result {
+                Ok(payload) => {
+                    let profile = SelfProfile {
+                        uid: payload.uid,
+                        sec_uid: payload.sec_uid,
+                        nickname: payload.name,
+                        avatar: payload.avatar,
+                    };
+                    self.finish_account_login(
+                        session,
+                        &profile,
+                        &payload.cookies,
+                        "登录失败，请重试",
+                    );
+                }
+                Err(msg) => self.set_login_state(false, Some(msg)),
+            },
+            AccountTask::Import { result } => self.handle_import_result(result),
+        }
+    }
+
+    fn poll_account_task(&mut self) {
+        let Some(rx) = self.account_rx.as_ref() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(task) => {
+                self.account_rx = None;
+                self.handle_account_task(task);
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                self.account_rx = None;
+                if self.login_busy {
+                    self.set_login_state(false, Some("账号操作异常中断，请重试".to_string()));
+                }
+            }
+        }
+    }
+
+    fn start_startup_check(&mut self) {
+        if self.accounts.index_of(&self.accounts.current).is_none() {
+            return;
+        }
+        let Some(header) = self.api_cookie_snapshot.clone().filter(|c| !c.is_empty()) else {
+            return;
+        };
+        let session = self.accounts.current.clone();
+        let cfg = self.config_dir.clone();
+        let (tx, rx) = mpsc::channel::<(String, StartupOutcome)>();
+        let spawned = thread::Builder::new()
+            .name("mydouyin-login-check".to_string())
+            .spawn(move || {
+                let mut client = DouyinClient::new(DEFAULT_PROFILE, cfg);
+                let outcome = match client.check_login(&header) {
+                    Ok(Some(profile)) => StartupOutcome::Valid(profile),
+                    Ok(None) => StartupOutcome::Invalid,
+                    Err(_) => StartupOutcome::Inconclusive,
+                };
+                let _ = tx.send((session, outcome));
+            });
+        if spawned.is_ok() {
+            self.startup_rx = Some(rx);
+        }
+    }
+
+    fn poll_startup_check(&mut self) {
+        let Some(rx) = self.startup_rx.as_ref() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok((session, outcome)) => {
+                self.startup_rx = None;
+                self.handle_startup_outcome(session, outcome);
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                self.startup_rx = None;
+            }
+        }
+    }
+
+    fn handle_startup_outcome(&mut self, session: String, outcome: StartupOutcome) {
+        if session != self.accounts.current || self.login_busy {
+            return;
+        }
+        match outcome {
+            StartupOutcome::Valid(profile) => {
+                if profile.uid.trim().is_empty() {
+                    self.handle_startup_logout();
+                    return;
+                }
+                let Some(idx) = self.accounts.index_of(&session) else {
+                    return;
+                };
+                let existing = &self.accounts.list[idx];
+                let updated = Account {
+                    session: session.clone(),
+                    uid: profile.uid.clone(),
+                    sec_uid: effective_sec_uid(&profile.uid, &profile.sec_uid),
+                    name: profile.nickname.clone(),
+                    avatar: profile.avatar.clone(),
+                };
+                if updated != *existing {
+                    self.accounts.list[idx] = updated;
+                    if let Err(e) = self.account_store.save_accounts(&self.accounts) {
+                        let _ = self
+                            .evt_tx
+                            .send(CoreEvent::Error(format!("保存账号信息失败: {e}")));
+                    }
+                    self.sync_logged_in_profile();
+                    self.emit_accounts();
+                }
+            }
+            StartupOutcome::Invalid => self.handle_startup_logout(),
+            // 网络/验证错误：保守保留原登录态，不打扰用户。
+            StartupOutcome::Inconclusive => {}
+        }
+    }
+
+    fn handle_startup_logout(&mut self) {
+        let mut updated = self.accounts.clone();
+        match self.account_store.logout(&mut updated) {
+            Ok(()) => {
+                self.accounts = updated;
+                self.sync_logged_in_profile();
+                self.refresh_cookie_snapshot();
+                self.emit_accounts();
+                self.set_login_state(false, Some(MSG_STARTUP_INVALID.to_string()));
+                self.cmd_reload_feed();
+            }
+            Err(e) => {
+                let _ = self
+                    .evt_tx
+                    .send(CoreEvent::Error(format!("清除失效登录失败: {e}")));
+                self.set_login_state(false, Some(MSG_STARTUP_INVALID.to_string()));
+            }
+        }
     }
 
     // --- 命令处理 -----------------------------------------------------------
@@ -669,6 +1250,11 @@ impl CoreState {
                 self.emit_history();
             }
             UiCommand::ReloadFeed => self.cmd_reload_feed(),
+            UiCommand::OpenLogin { add_account } => self.cmd_open_login(add_account),
+            UiCommand::SubmitCookieImport { raw } => self.cmd_submit_cookie_import(raw),
+            UiCommand::SwitchAccount { session } => self.cmd_switch_account(&session),
+            UiCommand::RemoveAccount { session } => self.cmd_remove_account(&session),
+            UiCommand::Logout => self.cmd_logout(),
             UiCommand::Shutdown => return true,
         }
         false
@@ -1364,17 +1950,23 @@ impl CoreState {
         let refresh_index = self.next_refresh_index;
         self.next_refresh_index = self.next_refresh_index.saturating_add(1);
         let cfg = self.config_dir.clone();
-        let (tx, rx) = mpsc::channel::<Result<Vec<FeedItem>, String>>();
+        let cookie = self.api_cookie_snapshot.clone().filter(|c| !c.is_empty());
+        let (tx, rx) = mpsc::channel::<(Result<Vec<FeedItem>, String>, bool)>();
         let spawned = thread::Builder::new()
             .name("mydouyin-feed".to_string())
             .spawn(move || {
                 let mut client = DouyinClient::new(DEFAULT_PROFILE, cfg);
+                let signed = cookie.is_some();
+                if let Some(c) = cookie {
+                    client.set_cookies(c);
+                }
                 let extra = feed_query(refresh_index);
-                let result = client
+                let raw = client
                     .get_raw(FEED_PATH, &extra)
-                    .and_then(|bytes| parse_feed(&bytes))
-                    .map_err(|e| e.to_string());
-                let _ = tx.send(result);
+                    .and_then(|bytes| parse_feed(&bytes));
+                let auth_expired = signed && raw.as_ref().is_err_and(is_auth_expired_api_error);
+                let result = raw.map_err(|e| e.to_string());
+                let _ = tx.send((result, auth_expired));
             });
         match spawned {
             Ok(_) => {
@@ -1395,13 +1987,16 @@ impl CoreState {
             return;
         };
         match rx.try_recv() {
-            Ok(result) => {
+            Ok((result, auth_expired)) => {
                 self.fetch_rx = None;
                 self.fetch_pending = false;
                 if self.reload_queued {
                     self.reload_queued = false;
                     self.start_feed_fetch();
                     return;
+                }
+                if auth_expired {
+                    self.send_login_hint(MSG_SESSION_HINT);
                 }
                 self.handle_feed_result(result);
             }
@@ -1644,13 +2239,20 @@ impl CoreState {
     fn spawn_detail(&mut self, kind: DetailKind, aweme_id: &str) {
         let cfg = self.config_dir.clone();
         let id_thread = aweme_id.to_string();
-        let (tx, rx) = mpsc::channel::<(String, Result<FeedItem, String>)>();
+        let cookie = self.api_cookie_snapshot.clone().filter(|c| !c.is_empty());
+        let (tx, rx) = mpsc::channel::<(String, Result<FeedItem, String>, bool)>();
         let spawned = thread::Builder::new()
             .name("mydouyin-detail".to_string())
             .spawn(move || {
                 let mut client = DouyinClient::new(DEFAULT_PROFILE, cfg);
-                let result = client.fetch_detail(&id_thread).map_err(|e| e.to_string());
-                let _ = tx.send((id_thread, result));
+                let signed = cookie.is_some();
+                if let Some(c) = cookie {
+                    client.set_cookies(c);
+                }
+                let raw = client.fetch_detail(&id_thread);
+                let auth_expired = signed && raw.as_ref().is_err_and(is_auth_expired_api_error);
+                let result = raw.map_err(|e| e.to_string());
+                let _ = tx.send((id_thread, result, auth_expired));
             });
         match spawned {
             Ok(_) => {
@@ -1682,9 +2284,12 @@ impl CoreState {
             return;
         };
         match rx.try_recv() {
-            Ok((aweme_id, result)) => {
+            Ok((aweme_id, result, auth_expired)) => {
                 self.detail_rx = None;
                 let kind = self.detail_inflight.take();
+                if auth_expired {
+                    self.send_login_hint(MSG_SESSION_HINT);
+                }
                 self.handle_detail_result(aweme_id, result, kind);
             }
             Err(TryRecvError::Empty) => {}
@@ -1893,6 +2498,8 @@ fn run_core(mut state: CoreState) {
         .evt_tx
         .send(CoreEvent::Settings(state.settings.clone()));
     state.emit_history();
+    state.emit_accounts();
+    state.start_startup_check();
     state.start_feed_fetch();
     loop {
         let mut shutdown = false;
@@ -1914,6 +2521,8 @@ fn run_core(mut state: CoreState) {
             break;
         }
         state.poll_current();
+        state.poll_account_task();
+        state.poll_startup_check();
         state.poll_warm();
         state.poll_fetch();
         state.poll_detail();
@@ -2165,5 +2774,135 @@ mod tests {
             },
         ];
         assert_eq!(quality_names(&it), vec!["1080P", "720P"]);
+    }
+
+    fn account(session: &str, uid: &str, sec_uid: &str, name: &str) -> Account {
+        Account {
+            session: session.into(),
+            uid: uid.into(),
+            sec_uid: sec_uid.into(),
+            name: name.into(),
+            avatar: String::new(),
+        }
+    }
+
+    #[test]
+    fn apply_login_success_adds_updates_and_dedupes() {
+        let empty = Accounts::default();
+        let (next, dropped) = apply_login_success(&empty, "s1", "100", "SEC1", "alice", "a.png");
+        assert!(dropped.is_empty());
+        assert_eq!(next.current, "s1");
+        assert_eq!(next.list.len(), 1);
+        assert_eq!(next.list[0].sec_uid, "SEC1");
+
+        // 同会话重新登录：更新元数据且不去重。
+        let (next2, dropped) = apply_login_success(&next, "s1", "100", "SEC1", "alice2", "b.png");
+        assert!(dropped.is_empty());
+        assert_eq!(next2.list.len(), 1);
+        assert_eq!(next2.list[0].name, "alice2");
+
+        // 同 sec_uid 新会话：替换旧会话并返回被丢弃 session。
+        let (next3, dropped) = apply_login_success(&next2, "s2", "100", "SEC1", "alice3", "");
+        assert_eq!(dropped, vec!["s1"]);
+        assert_eq!(next3.current, "s2");
+        assert_eq!(next3.list.len(), 1);
+        assert_eq!(next3.list[0].session, "s2");
+
+        // 不同账号：追加为新账号，当前切到新账号。
+        let (next4, dropped) = apply_login_success(&next3, "s3", "200", "SEC2", "bob", "");
+        assert!(dropped.is_empty());
+        assert_eq!(next4.current, "s3");
+        assert_eq!(next4.list.len(), 2);
+
+        // 空 sec_uid 回退为 uid（兼容旧账号/资料缺字段）。
+        let (next5, _) = apply_login_success(&empty, "s9", "77", "", "n", "");
+        assert_eq!(next5.list[0].sec_uid, "77");
+    }
+
+    #[test]
+    fn matching_account_session_prefers_sec_uid_then_uid() {
+        let accs = Accounts {
+            current: "s1".into(),
+            list: vec![
+                account("s1", "1", "SEC1", "one"),
+                account("s2", "2", "SEC2", "two"),
+            ],
+        };
+        assert_eq!(
+            matching_account_session(&accs, "999", "SEC2"),
+            Some("s2".into())
+        );
+        // sec_uid 不同但 uid 相同：两者均有 sec_uid 时以 sec_uid 为准，不匹配。
+        assert_eq!(matching_account_session(&accs, "1", "OTHER"), None);
+        // 入参 sec_uid 为空时按 uid 匹配。
+        assert_eq!(matching_account_session(&accs, "1", ""), Some("s1".into()));
+        assert_eq!(matching_account_session(&accs, "404", "NONE"), None);
+    }
+
+    #[test]
+    fn login_target_session_reuses_current_unless_adding() {
+        let empty = Accounts::default();
+        let new_from_empty = login_target_session(&empty, false);
+        assert!(new_from_empty.starts_with("douyin-account-"));
+
+        let accs = Accounts {
+            current: "cur".into(),
+            list: vec![account("cur", "1", "SEC1", "one")],
+        };
+        assert_eq!(login_target_session(&accs, false), "cur");
+        let added = login_target_session(&accs, true);
+        assert_ne!(added, "cur");
+        assert!(added.starts_with("douyin-account-"));
+
+        // current 失效（不在列表）时即使 add_account=false 也新建。
+        let broken = Accounts {
+            current: "missing".into(),
+            list: vec![account("cur", "1", "SEC1", "one")],
+        };
+        let s = login_target_session(&broken, false);
+        assert_ne!(s, "cur");
+        assert_ne!(s, "missing");
+    }
+
+    #[test]
+    fn account_view_maps_fields_and_auth_error_classification() {
+        let a = account("s1", "10", "SEC10", "alice");
+        let view = AccountView::from(&a);
+        assert_eq!(view.session, "s1");
+        assert_eq!(view.uid, "10");
+        assert_eq!(view.sec_uid, "SEC10");
+        assert_eq!(view.name, "alice");
+
+        assert!(is_auth_expired_api_error(&ApiError::Verify {
+            path: "/x".into()
+        }));
+        assert!(is_auth_expired_api_error(&ApiError::Empty {
+            path: "/x".into()
+        }));
+        assert!(is_auth_expired_api_error(&ApiError::StatusCode {
+            path: "/x".into(),
+            code: 8
+        }));
+        assert!(!is_auth_expired_api_error(&ApiError::StatusCode {
+            path: "/x".into(),
+            code: 5
+        }));
+        assert!(!is_auth_expired_api_error(&ApiError::NotJson {
+            path: "/x".into()
+        }));
+    }
+
+    #[test]
+    fn cookies_from_pairs_normalizes_domain_and_skips_empty_names() {
+        let pairs = vec![
+            ("sessionid".to_string(), "secret".to_string()),
+            ("".to_string(), "ignored".to_string()),
+        ];
+        let cs = cookies_from_pairs(&pairs);
+        assert_eq!(cs.len(), 1);
+        assert_eq!(cs[0].name, "sessionid");
+        assert_eq!(cs[0].domain, ".douyin.com");
+        assert_eq!(cs[0].path, "/");
+        assert!(cookies::logged_in(&cs));
     }
 }

@@ -10,10 +10,15 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use mydouyin_core::history::HistoryEntry;
-use mydouyin_core::runtime::{CoreEvent, CoreHandle, UiCommand};
+use mydouyin_core::runtime::{AccountView, CoreEvent, CoreHandle, UiCommand};
 use mydouyin_core::settings::Settings;
 use mydouyin_media::mf::VideoFrame;
 
+use crate::accounts_ui::{
+    account_display_name, account_initial, account_label, import_can_submit,
+    import_submitted_successfully, is_current_account, login_banner_text, MSG_BUSY_HINT,
+    MSG_IMPORT_PLACEHOLDER,
+};
 use crate::layout::{compute_video_layout, ScaleMode};
 use crate::settings_panel::{format_time, rate_label, truncate_chars, RATE_OPTIONS, SMART_QUALITY};
 use crate::shortcuts::{self, ShortcutAction};
@@ -60,6 +65,13 @@ pub struct MydouyinApp {
     history: Vec<HistoryEntry>,
     show_settings: bool,
     show_history: bool,
+    show_account_panel: bool,
+    show_import_dialog: bool,
+    accounts: Vec<AccountView>,
+    current_account: Option<AccountView>,
+    login_busy: bool,
+    login_message: Option<String>,
+    import_text: String,
     fullscreen: bool,
     mini_mode: bool,
     clear_screen: bool,
@@ -99,6 +111,13 @@ impl MydouyinApp {
             history: Vec::new(),
             show_settings: false,
             show_history: false,
+            show_account_panel: false,
+            show_import_dialog: false,
+            accounts: Vec::new(),
+            current_account: None,
+            login_busy: false,
+            login_message: None,
+            import_text: String::new(),
             fullscreen: false,
             mini_mode: false,
             clear_screen: false,
@@ -186,6 +205,18 @@ impl MydouyinApp {
                     self.settings = s;
                 }
                 CoreEvent::History(h) => self.history = h,
+                CoreEvent::Accounts { current, list } => {
+                    self.current_account = current;
+                    self.accounts = list;
+                }
+                CoreEvent::LoginState { busy, message } => {
+                    if import_submitted_successfully(busy, message.as_deref()) {
+                        self.show_import_dialog = false;
+                        self.import_text.clear();
+                    }
+                    self.login_busy = busy;
+                    self.login_message = message;
+                }
                 CoreEvent::Error(msg) => self.error_banner = Some(msg),
             }
         }
@@ -251,9 +282,12 @@ impl MydouyinApp {
             ShortcutAction::Escape => {
                 if self.fullscreen {
                     self.set_fullscreen(ctx, false);
-                } else if self.show_settings || self.show_history {
+                } else if self.show_import_dialog {
+                    self.show_import_dialog = false;
+                } else if self.show_settings || self.show_history || self.show_account_panel {
                     self.show_settings = false;
                     self.show_history = false;
+                    self.show_account_panel = false;
                 } else if self.clear_screen {
                     self.clear_screen = false;
                 }
@@ -303,6 +337,10 @@ impl MydouyinApp {
             || self.ended
             || self.show_settings
             || self.show_history
+            || self.show_account_panel
+            || self.show_import_dialog
+            || self.login_busy
+            || self.login_message.is_some()
             || self.error_banner.is_some()
         {
             self.controls_visible = true;
@@ -313,6 +351,12 @@ impl MydouyinApp {
         if self.playing
             && !self.ended
             && !hovering_bottom
+            && !self.show_settings
+            && !self.show_history
+            && !self.show_account_panel
+            && !self.show_import_dialog
+            && !self.login_busy
+            && self.login_message.is_none()
             && now.duration_since(self.last_activity) > OVERLAY_IDLE
         {
             self.controls_visible = false;
@@ -594,16 +638,227 @@ impl MydouyinApp {
             self.show_settings = !self.show_settings;
             if self.show_settings {
                 self.show_history = false;
+                self.show_account_panel = false;
             }
         }
         if toggle_history {
             self.show_history = !self.show_history;
             if self.show_history {
                 self.show_settings = false;
+                self.show_account_panel = false;
             }
         }
         if toggle_clear {
             self.clear_screen = !self.clear_screen;
+        }
+    }
+
+    fn show_account_button(&mut self, ctx: &egui::Context) {
+        let (label, initial) = match &self.current_account {
+            Some(cur) => (
+                truncate_chars(&account_display_name(cur), 12),
+                Some(account_initial(cur)),
+            ),
+            None => ("未登录".to_string(), None),
+        };
+        let mut clicked = false;
+        egui::Area::new(egui::Id::unique("account_button"))
+            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-12.0, 10.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(egui::Color32::from_black_alpha(150))
+                    .inner_margin(egui::Margin::same(6))
+                    .show(ui, |ui| {
+                        let text = match &initial {
+                            Some(i) => format!("{i} {label}"),
+                            None => label.clone(),
+                        };
+                        if ui.button(text).clicked() {
+                            clicked = true;
+                        }
+                    });
+            });
+        if clicked {
+            self.show_account_panel = !self.show_account_panel;
+            if self.show_account_panel {
+                self.show_settings = false;
+                self.show_history = false;
+            }
+        }
+    }
+
+    fn show_account_panel_contents(&mut self, ui: &mut egui::Ui) {
+        let mut cmds: Vec<UiCommand> = Vec::new();
+        let mut open_import = false;
+        let busy = self.login_busy;
+        let current = self.current_account.clone();
+        let accounts = self.accounts.clone();
+        let login_text = login_banner_text(busy, self.login_message.as_deref());
+
+        ui.heading("账号");
+        ui.separator();
+        match &current {
+            Some(cur) => {
+                ui.label(format!("当前账号：{}", account_label(cur)));
+                if ui
+                    .add_enabled(!busy, egui::Button::new("扫码登录（当前账号）"))
+                    .clicked()
+                {
+                    cmds.push(UiCommand::OpenLogin { add_account: false });
+                }
+            }
+            None => {
+                ui.label("未登录");
+                if ui
+                    .add_enabled(!busy, egui::Button::new("扫码登录"))
+                    .clicked()
+                {
+                    cmds.push(UiCommand::OpenLogin { add_account: false });
+                }
+            }
+        }
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(!busy, egui::Button::new("添加账号（扫码）"))
+                .clicked()
+            {
+                cmds.push(UiCommand::OpenLogin { add_account: true });
+            }
+            if ui
+                .add_enabled(!busy, egui::Button::new("导入 Cookie"))
+                .clicked()
+            {
+                open_import = true;
+            }
+        });
+        if busy {
+            ui.small(MSG_BUSY_HINT);
+        }
+        if let Some(text) = login_text {
+            ui.small(text);
+        }
+        ui.separator();
+        ui.label("账号列表");
+        if accounts.is_empty() {
+            ui.small("暂无已保存账号");
+        }
+        egui::ScrollArea::vertical()
+            .max_height(320.0)
+            .show(ui, |ui| {
+                for acc in &accounts {
+                    let is_current = is_current_account(acc, current.as_ref());
+                    ui.horizontal(|ui| {
+                        let label = truncate_chars(&account_label(acc), 24);
+                        if is_current {
+                            ui.strong(format!("{label}（当前）"));
+                        } else {
+                            ui.label(label);
+                        }
+                        if !is_current && ui.add_enabled(!busy, egui::Button::new("切换")).clicked()
+                        {
+                            cmds.push(UiCommand::SwitchAccount {
+                                session: acc.session.clone(),
+                            });
+                        }
+                        if ui.add_enabled(!busy, egui::Button::new("删除")).clicked() {
+                            cmds.push(UiCommand::RemoveAccount {
+                                session: acc.session.clone(),
+                            });
+                        }
+                    });
+                }
+            });
+        ui.separator();
+        if ui
+            .add_enabled(
+                !busy && current.is_some(),
+                egui::Button::new("退出当前登录"),
+            )
+            .clicked()
+        {
+            cmds.push(UiCommand::Logout);
+        }
+        if open_import {
+            self.show_import_dialog = true;
+            self.login_message = None;
+        }
+        for cmd in cmds {
+            self.handle.send(cmd);
+        }
+    }
+
+    fn show_import_dialog_window(&mut self, ctx: &egui::Context) {
+        if !self.show_import_dialog {
+            return;
+        }
+        let mut open = true;
+        let mut submit_raw: Option<String> = None;
+        let mut close_requested = false;
+        egui::Window::new("导入 Cookie")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(460.0)
+            .show(ctx, |ui| {
+                ui.label("在浏览器登录 douyin.com 后，粘贴 Cookie 请求头、Copy as cURL 或 Cookie-Editor 导出的 JSON。");
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.import_text)
+                        .hint_text(MSG_IMPORT_PLACEHOLDER)
+                        .desired_rows(7)
+                        .desired_width(f32::INFINITY),
+                );
+                ui.small("校验通过前不会覆盖当前账号；Cookie 仅以 DPAPI 加密保存。");
+                if let Some(msg) = login_banner_text(self.login_busy, self.login_message.as_deref())
+                {
+                    ui.label(egui::RichText::new(msg).color(egui::Color32::from_rgb(255, 210, 120)));
+                }
+                ui.horizontal(|ui| {
+                    let can_submit = import_can_submit(self.login_busy, &self.import_text);
+                    let button = if self.login_busy { "验证中…" } else { "导入" };
+                    if ui
+                        .add_enabled(can_submit, egui::Button::new(button))
+                        .clicked()
+                    {
+                        submit_raw = Some(self.import_text.clone());
+                    }
+                    if ui.button("取消").clicked() {
+                        close_requested = true;
+                    }
+                });
+            });
+        if !open || close_requested {
+            self.show_import_dialog = false;
+        }
+        if let Some(raw) = submit_raw {
+            self.handle.send(UiCommand::SubmitCookieImport { raw });
+        }
+    }
+
+    fn show_login_banner(&mut self, ctx: &egui::Context) {
+        let Some(text) = login_banner_text(self.login_busy, self.login_message.as_deref()) else {
+            return;
+        };
+        let busy = self.login_busy;
+        let mut close = false;
+        egui::Area::new(egui::Id::unique("login_banner"))
+            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-12.0, 52.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(egui::Color32::from_rgb(32, 44, 68))
+                    .inner_margin(egui::Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(&text).color(egui::Color32::WHITE));
+                            if !busy && ui.button("关闭").clicked() {
+                                close = true;
+                            }
+                        });
+                    });
+            });
+        if close {
+            self.login_message = None;
         }
     }
 
@@ -724,6 +979,14 @@ impl eframe::App for MydouyinApp {
                     crate::settings_panel::show_history(ui, &self.history, &self.handle);
                 });
         }
+        if !self.mini_mode && self.show_account_panel {
+            egui::Panel::right("account_side")
+                .resizable(false)
+                .default_size(300.0)
+                .show(ui, |ui| {
+                    self.show_account_panel_contents(ui);
+                });
+        }
 
         // 5. 中央视频区域。
         self.show_central(ui, &ctx);
@@ -738,10 +1001,13 @@ impl eframe::App for MydouyinApp {
         if show_controls {
             if !self.mini_mode {
                 self.show_top_overlay(&ctx);
+                self.show_account_button(&ctx);
             }
             self.show_bottom_controls(&ctx, bar_w);
         }
+        self.show_login_banner(&ctx);
         self.show_error_banner(&ctx);
+        self.show_import_dialog_window(&ctx);
 
         // 7. 自动截图模式。
         self.handle_screenshot(&ctx);

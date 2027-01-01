@@ -3,6 +3,7 @@
 //! 负责主框架、信息流与卡片、播放器叠加层、评论区、直播、私信、设置、
 //! 更新提示等界面与交互，不直接发起网络请求。
 
+pub mod accounts_ui;
 pub mod app;
 pub mod layout;
 pub mod settings_panel;

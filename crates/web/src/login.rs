@@ -35,6 +35,8 @@ pub struct LoginResult {
     pub cookies: Vec<(String, String)>,
     pub sessionid: String,
     pub uid: String,
+    /// 用户 sec_uid（`user.sec_uid`），用于账号去重与后续功能。
+    pub sec_uid: String,
     pub nickname: String,
     /// 头像 URL（`user.avatar_thumb.url_list[0]`），用于 accounts.json 元数据。
     pub avatar: String,
@@ -224,6 +226,11 @@ fn check_login(
 
     let user = &body["user"];
     let uid = user.get("uid").map(uid_to_string).unwrap_or_default();
+    let sec_uid = user
+        .get("sec_uid")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
     let nickname = user
         .get("nickname")
         .and_then(|v| v.as_str())
@@ -251,6 +258,7 @@ fn check_login(
         cookies,
         sessionid,
         uid,
+        sec_uid,
         nickname,
         avatar,
     }))

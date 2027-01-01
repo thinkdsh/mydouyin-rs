@@ -6,6 +6,8 @@
 #[cfg(windows)]
 pub mod secure;
 
+pub mod accounts;
+pub mod cookies;
 pub mod history;
 pub mod paths;
 pub mod runtime;

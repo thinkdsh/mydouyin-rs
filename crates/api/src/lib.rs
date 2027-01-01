@@ -4,6 +4,7 @@
 //! 各接口请求与解析（视频、用户、评论、直播、私信 IM）。
 
 pub mod client;
+pub mod detail;
 pub mod device;
 pub mod feed;
 pub mod http;

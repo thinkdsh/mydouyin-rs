@@ -8,5 +8,6 @@ pub mod secure;
 
 pub mod history;
 pub mod paths;
+pub mod runtime;
 pub mod settings;
 pub mod update;

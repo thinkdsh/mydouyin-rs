@@ -1681,6 +1681,8 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "ed25519-dalek",
+ "mydouyin-api",
+ "mydouyin-media",
  "mydouyin-web",
  "rusqlite",
  "serde",

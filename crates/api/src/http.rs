@@ -10,6 +10,9 @@ pub enum HttpProfile {
     NativeTlsH1,
 }
 
+/// 默认 HTTP profile：rustls + HTTP/2。
+pub const DEFAULT_PROFILE: HttpProfile = HttpProfile::RustlsH2;
+
 impl HttpProfile {
     pub fn parse(s: &str) -> Option<Self> {
         match s {
@@ -96,6 +99,12 @@ impl From<serde_json::Error> for ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_profile_is_rustls_h2() {
+        assert_eq!(DEFAULT_PROFILE, HttpProfile::RustlsH2);
+        assert_eq!(DEFAULT_PROFILE.name(), "rustls-h2");
+    }
 
     fn error_with_sensitive_url() -> reqwest::Error {
         let client = Client::builder().no_proxy().build().expect("build client");

@@ -219,6 +219,15 @@ impl DouyinClient {
             serde_json::from_slice(&bytes).map_err(|_| ApiError::NotJson { path: path.into() })?;
         Ok(v)
     }
+
+    /// 拉取单条视频详情并解析为 `FeedItem`（用于 URL 过期刷新与历史续播）。
+    pub fn fetch_detail(&mut self, aweme_id: &str) -> Result<crate::feed::FeedItem, ApiError> {
+        let bytes = self.get_raw(
+            crate::detail::DETAIL_PATH,
+            &crate::detail::detail_query(aweme_id),
+        )?;
+        crate::detail::parse_detail(&bytes)
+    }
 }
 
 #[cfg(test)]

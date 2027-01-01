@@ -1,0 +1,1832 @@
+//! Core 播放编排运行时：UI 命令/事件通道、推荐流队列、预取、详情刷新容灾与历史续播。
+//!
+//! 线程模型：UI 通过 [`CoreHandle`] 发送 [`UiCommand`] 并从事件通道接收 [`CoreEvent`]；
+//! core 线程独占设置、历史存储、媒体代理、播放器与预热会话，以约 5ms 周期非阻塞轮询。
+//! 推荐流/详情抓取与预热播放器在短生命周期后台线程中创建（各自使用独立
+//! [`DouyinClient::new`](mydouyin_api::client::DouyinClient::new) 或 [`Player`]），
+//! 结果经内部 mpsc 回传 core 线程。
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use mydouyin_api::client::DouyinClient;
+use mydouyin_api::feed::{parse_feed, FeedItem, FEED_PATH};
+use mydouyin_api::http::DEFAULT_PROFILE;
+use mydouyin_media::mf::VideoFrame;
+use mydouyin_media::player::{Player, PlayerCommand, PlayerEvent, PlayerMeta, PlayerOptions};
+use mydouyin_media::proxy::MediaProxy;
+
+use crate::history::{resume_position_ms, HistoryEntry, HistoryStore};
+use crate::settings::Settings;
+
+const POLL_INTERVAL: Duration = Duration::from_millis(5);
+const PROGRESS_SAVE_INTERVAL: Duration = Duration::from_secs(2);
+const HISTORY_LIMIT: u32 = 50;
+/// 预热会话等待 Ready + 首帧的上限（不含 `Player::start` 打开解码器的耗时）。
+const WARM_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+/// 预热失败后的重试冷却，避免持续失败时空转重建解码器。
+const PREFETCH_BACKOFF: Duration = Duration::from_secs(5);
+/// 剩余可播条目不超过该值时后台抓取下一页推荐流。
+const LOW_QUEUE_WATERMARK: usize = 2;
+const REFERER: &str = "https://www.douyin.com/";
+const SETTINGS_FILE: &str = "settings.json";
+const HISTORY_FILE: &str = "history.db";
+const META_TIMEOUT_POLL: Duration = Duration::from_millis(50);
+
+#[derive(Debug, Clone)]
+pub enum UiCommand {
+    PlayPause,
+    Next,
+    Prev,
+    Seek(i64),
+    SeekBy(i64),
+    SetRate(f32),
+    SetVolume(f32),
+    SetMuted(bool),
+    ToggleLoop,
+    SetQuality(String),
+    SetFilterCommerce(bool),
+    SetSkipLive(bool),
+    SetPrefetch(bool),
+    SetAutoplayNext(bool),
+    /// aweme_id：后台拉取详情后播放。
+    PlayHistory(String),
+    RemoveHistory(String),
+    ClearHistory,
+    ReloadFeed,
+    Shutdown,
+}
+
+pub enum CoreEvent {
+    Settings(Settings),
+    History(Vec<HistoryEntry>),
+    VideoStarted {
+        id: String,
+        desc: String,
+        author: String,
+        width: u32,
+        height: u32,
+        duration_ms: i64,
+        has_audio: bool,
+        hardware: bool,
+        adapter: String,
+        quality: String,
+        qualities: Vec<String>,
+        resumed_from_ms: i64,
+    },
+    Frame(Arc<VideoFrame>),
+    Progress {
+        position_ms: i64,
+        duration_ms: i64,
+    },
+    PlaybackState {
+        playing: bool,
+        ended: bool,
+        rate: f32,
+        volume: f32,
+        muted: bool,
+        loop_one: bool,
+    },
+    Error(String),
+}
+
+pub struct CoreHandle {
+    cmd_tx: Sender<UiCommand>,
+    evt_rx: Receiver<CoreEvent>,
+}
+
+impl CoreHandle {
+    /// 启动 core 线程：同步打开历史库与回环代理，异步拉取推荐流并自动起播首条可播视频。
+    pub fn spawn(config_dir: PathBuf) -> Result<Self, String> {
+        let history = HistoryStore::open(&config_dir.join(HISTORY_FILE))
+            .map_err(|e| format!("open history: {e}"))?;
+        let proxy = MediaProxy::start().map_err(|e| format!("start media proxy: {e}"))?;
+        let settings = Settings::load(&config_dir.join(SETTINGS_FILE));
+        let (cmd_tx, cmd_rx) = mpsc::channel::<UiCommand>();
+        let (evt_tx, evt_rx) = mpsc::channel::<CoreEvent>();
+        let state = CoreState::new(
+            config_dir,
+            settings,
+            history,
+            Arc::new(proxy),
+            evt_tx,
+            cmd_rx,
+        );
+        thread::Builder::new()
+            .name("mydouyin-core".to_string())
+            .spawn(move || run_core(state))
+            .map_err(|e| format!("spawn core thread: {e}"))?;
+        Ok(Self { cmd_tx, evt_rx })
+    }
+
+    pub fn send(&self, cmd: UiCommand) {
+        let _ = self.cmd_tx.send(cmd);
+    }
+
+    pub fn try_recv(&self) -> Option<CoreEvent> {
+        self.evt_rx.try_recv().ok()
+    }
+
+    pub fn recv_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<CoreEvent, std::sync::mpsc::RecvTimeoutError> {
+        self.evt_rx.recv_timeout(timeout)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 纯逻辑（可离线单测）
+// ---------------------------------------------------------------------------
+
+fn keep_item(it: &FeedItem, filter_commerce: bool, skip_live: bool) -> bool {
+    if it.is_live {
+        // skip_live=true 丢弃；false 时保留标记，但 M1 不可播由编排层跳过。
+        !skip_live
+    } else {
+        !(it.commerce && filter_commerce)
+    }
+}
+
+pub fn filter_items(items: Vec<FeedItem>, filter_commerce: bool, skip_live: bool) -> Vec<FeedItem> {
+    items
+        .into_iter()
+        .filter(|it| keep_item(it, filter_commerce, skip_live))
+        .collect()
+}
+
+/// 从 `from` 出发沿 `dir`（+1/-1）在范围 [0, len) 内寻找相邻的下一个非直播条目。
+/// `from` 本身不参与匹配；只有直播条目或越界时返回 `None`。
+pub fn next_playable_index(items: &[FeedItem], from: usize, dir: i32) -> Option<usize> {
+    let step: i64 = if dir > 0 {
+        1
+    } else if dir < 0 {
+        -1
+    } else {
+        return None;
+    };
+    if items.is_empty() || from >= items.len() {
+        return None;
+    }
+    let len = items.len() as i64;
+    let mut i = from as i64 + step;
+    while i >= 0 && i < len {
+        if !items[i as usize].is_live {
+            return Some(i as usize);
+        }
+        i += step;
+    }
+    None
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum RetryAction {
+    RefreshDetail,
+    Fail,
+}
+
+/// 本次条目是否已重试过：未重试过则刷新详情重试一次，否则直接失败。
+pub fn retry_action(retried: bool) -> RetryAction {
+    if retried {
+        RetryAction::Fail
+    } else {
+        RetryAction::RefreshDetail
+    }
+}
+
+fn quality_names(item: &FeedItem) -> Vec<String> {
+    let mut seen = HashSet::new();
+    item.qualities
+        .iter()
+        .map(|q| q.name.trim().to_string())
+        .filter(|name| !name.is_empty() && seen.insert(name.clone()))
+        .collect()
+}
+
+fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn feed_query(refresh_index: u32) -> String {
+    format!(
+        "count=10&refresh_index={refresh_index}&video_type_select=1&aweme_pc_rec_raw_data=%7B%7D&globalwid=&pull_type=0"
+    )
+}
+
+fn video_started_event(
+    item: &FeedItem,
+    meta: Option<&PlayerMeta>,
+    quality: &str,
+    resumed_from_ms: i64,
+    hardware: bool,
+) -> CoreEvent {
+    let (width, height, duration_ms, has_audio, adapter) = match meta {
+        Some(m) => (
+            if m.width > 0 { m.width } else { item.width },
+            if m.height > 0 { m.height } else { item.height },
+            if m.duration_ms > 0 {
+                m.duration_ms
+            } else {
+                item.duration_ms
+            },
+            m.has_audio,
+            m.adapter.clone(),
+        ),
+        None => (
+            item.width,
+            item.height,
+            item.duration_ms,
+            false,
+            String::new(),
+        ),
+    };
+    CoreEvent::VideoStarted {
+        id: item.id.clone(),
+        desc: item.desc.clone(),
+        author: item.author.clone(),
+        width,
+        height,
+        duration_ms,
+        has_audio,
+        hardware,
+        adapter,
+        quality: quality.to_string(),
+        qualities: quality_names(item),
+        resumed_from_ms,
+    }
+}
+
+/// 写入一条历史进度并在成功时广播 `History(recent(50))`。
+fn save_progress(
+    history: &HistoryStore,
+    evt_tx: &Sender<CoreEvent>,
+    item: &FeedItem,
+    duration_ms: i64,
+    position_ms: i64,
+) -> bool {
+    let entry = HistoryEntry {
+        aweme_id: item.id.clone(),
+        title: item.desc.clone(),
+        author: item.author.clone(),
+        cover: item.cover.clone(),
+        position_ms: position_ms.max(0),
+        duration_ms: duration_ms.max(0),
+        watched_at: now_unix(),
+    };
+    if history.upsert_progress(&entry).is_err() {
+        return false;
+    }
+    if let Ok(recent) = history.recent(HISTORY_LIMIT) {
+        let _ = evt_tx.send(CoreEvent::History(recent));
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// 运行时内部状态
+// ---------------------------------------------------------------------------
+
+type FeedRx = Receiver<Result<Vec<FeedItem>, String>>;
+type DetailRx = Receiver<(String, Result<FeedItem, String>)>;
+type WarmRx = Receiver<Result<WarmSlot, String>>;
+
+#[derive(Debug, Clone)]
+enum DetailKind {
+    Retry { item_id: String },
+    PlayHistory { gen: u64 },
+}
+
+struct WarmSlot {
+    item: FeedItem,
+    player: Player,
+    first_frame: Arc<VideoFrame>,
+    meta: PlayerMeta,
+    started_at: Instant,
+}
+
+struct CurrentPlayback {
+    item: FeedItem,
+    player: Player,
+    retried: bool,
+    last_position_ms: i64,
+    last_saved_at: Instant,
+    started_at: Instant,
+    selected_quality: String,
+    meta: Option<PlayerMeta>,
+    video_started_sent: bool,
+    duration_ms: i64,
+    resumed_from_ms: i64,
+}
+
+struct CoreState {
+    config_dir: PathBuf,
+    settings: Settings,
+    history: HistoryStore,
+    evt_tx: Sender<CoreEvent>,
+    cmd_rx: Receiver<UiCommand>,
+    proxy: Arc<MediaProxy>,
+    /// 全部抓取到的原始条目（含被过滤项），过滤器切换时据此重建队列。
+    all_items: Vec<FeedItem>,
+    /// 经过滤后的可导航队列；当前播放条目即便被过滤也会保留在队列中。
+    items: Vec<FeedItem>,
+    current_index: Option<usize>,
+    current: Option<CurrentPlayback>,
+    warm: Option<WarmSlot>,
+    warm_pending: bool,
+    warm_rx: Option<WarmRx>,
+    warm_cancel: Arc<AtomicBool>,
+    fetch_pending: bool,
+    fetch_rx: Option<FeedRx>,
+    reload_queued: bool,
+    next_refresh_index: u32,
+    auto_fetch_blocked: bool,
+    detail_inflight: Option<DetailKind>,
+    detail_rx: Option<DetailRx>,
+    /// 待完成的详情刷新重试：`(aweme_id, position_ms)`。
+    retry_context: Option<(String, i64)>,
+    /// 待开始的 `PlayHistory` 详情请求：`(aweme_id, nav_gen)`。
+    queued_history: Option<(String, u64)>,
+    /// `Next`/`Prev` 到达队尾但队列不足时的待推进方向。
+    pending_advance: Option<i32>,
+    prefetch_retry_after: Option<Instant>,
+    playing: bool,
+    ended: bool,
+    /// 非预热切视频的命令接收时刻，用于首个 `Frame` 到达时记录 `switch_ms`。
+    pending_switch: Option<Instant>,
+    /// 播放导航代次：每开始一次新的选片（Next/Prev/PlayHistory/ReloadFeed）递增，
+    /// 用于丢弃过期的异步详情结果。
+    nav_gen: u64,
+}
+
+impl CoreState {
+    fn new(
+        config_dir: PathBuf,
+        settings: Settings,
+        history: HistoryStore,
+        proxy: Arc<MediaProxy>,
+        evt_tx: Sender<CoreEvent>,
+        cmd_rx: Receiver<UiCommand>,
+    ) -> Self {
+        Self {
+            config_dir,
+            settings,
+            history,
+            evt_tx,
+            cmd_rx,
+            proxy,
+            all_items: Vec::new(),
+            items: Vec::new(),
+            current_index: None,
+            current: None,
+            warm: None,
+            warm_pending: false,
+            warm_rx: None,
+            warm_cancel: Arc::new(AtomicBool::new(false)),
+            fetch_pending: false,
+            fetch_rx: None,
+            reload_queued: false,
+            next_refresh_index: 1,
+            auto_fetch_blocked: false,
+            detail_inflight: None,
+            detail_rx: None,
+            retry_context: None,
+            queued_history: None,
+            pending_advance: None,
+            prefetch_retry_after: None,
+            playing: false,
+            ended: false,
+            pending_switch: None,
+            nav_gen: 0,
+        }
+    }
+
+    fn settings_path(&self) -> PathBuf {
+        self.config_dir.join(SETTINGS_FILE)
+    }
+
+    fn persist_settings(&mut self) {
+        if let Err(e) = self.settings.save(&self.settings_path()) {
+            let _ = self
+                .evt_tx
+                .send(CoreEvent::Error(format!("保存设置失败: {e}")));
+        }
+    }
+
+    fn broadcast_settings(&self) {
+        let _ = self.evt_tx.send(CoreEvent::Settings(self.settings.clone()));
+        self.emit_playback_state();
+    }
+
+    fn emit_playback_state(&self) {
+        let _ = self.evt_tx.send(CoreEvent::PlaybackState {
+            playing: self.playing,
+            ended: self.ended,
+            rate: self.settings.default_rate,
+            volume: self.settings.volume,
+            muted: self.settings.muted,
+            loop_one: self.settings.loop_one,
+        });
+    }
+
+    fn emit_history(&self) {
+        let recent = self.history.recent(HISTORY_LIMIT).unwrap_or_default();
+        let _ = self.evt_tx.send(CoreEvent::History(recent));
+    }
+
+    // --- 命令处理 -----------------------------------------------------------
+
+    /// 返回 `true` 表示收到 `Shutdown` 或命令通道断开。
+    fn handle_command(&mut self, cmd: UiCommand) -> bool {
+        match cmd {
+            UiCommand::PlayPause => self.cmd_play_pause(),
+            UiCommand::Next => {
+                let cmd_at = Instant::now();
+                self.cmd_next_prev(1, cmd_at);
+            }
+            UiCommand::Prev => {
+                let cmd_at = Instant::now();
+                self.cmd_next_prev(-1, cmd_at);
+            }
+            UiCommand::Seek(ms) => self.cmd_seek(ms),
+            UiCommand::SeekBy(delta) => {
+                if let Some(cur) = self.current.as_ref() {
+                    let target = cur.last_position_ms.saturating_add(delta).max(0);
+                    self.cmd_seek(target);
+                }
+            }
+            UiCommand::SetRate(rate) => {
+                self.settings.default_rate = rate;
+                self.settings = self.settings.normalized();
+                self.persist_settings();
+                if let Some(cur) = self.current.as_ref() {
+                    cur.player
+                        .send(PlayerCommand::SetRate(self.settings.default_rate));
+                }
+                self.broadcast_settings();
+            }
+            UiCommand::SetVolume(volume) => {
+                self.settings.volume = volume;
+                self.settings = self.settings.normalized();
+                self.persist_settings();
+                if let Some(cur) = self.current.as_ref() {
+                    cur.player
+                        .send(PlayerCommand::SetVolume(self.settings.volume));
+                }
+                self.broadcast_settings();
+            }
+            UiCommand::SetMuted(muted) => {
+                self.settings.muted = muted;
+                self.settings = self.settings.normalized();
+                self.persist_settings();
+                if let Some(cur) = self.current.as_ref() {
+                    cur.player
+                        .send(PlayerCommand::SetMuted(self.settings.muted));
+                }
+                self.broadcast_settings();
+            }
+            UiCommand::ToggleLoop => {
+                self.settings.loop_one = !self.settings.loop_one;
+                self.settings = self.settings.normalized();
+                self.persist_settings();
+                // 单集循环由编排层在 Ended 时决定（见 handle_ended），可即时切换，无需重建 Player。
+                self.broadcast_settings();
+            }
+            UiCommand::SetQuality(quality) => {
+                self.settings.quality = quality;
+                self.settings = self.settings.normalized();
+                self.persist_settings();
+                self.broadcast_settings();
+                // 清晰度偏好变化会影响下一条视频的选档，旧预热会话必须丢弃。
+                self.drop_warm();
+                self.apply_quality_change();
+            }
+            UiCommand::SetFilterCommerce(enabled) => {
+                self.settings.filter_commerce = enabled;
+                self.settings = self.settings.normalized();
+                self.persist_settings();
+                self.broadcast_settings();
+                self.drop_warm();
+                self.rebuild_queue(None);
+            }
+            UiCommand::SetSkipLive(skip) => {
+                self.settings.skip_live = skip;
+                self.settings = self.settings.normalized();
+                self.persist_settings();
+                self.broadcast_settings();
+                self.drop_warm();
+                self.rebuild_queue(None);
+            }
+            UiCommand::SetPrefetch(enabled) => {
+                self.settings.prefetch = enabled;
+                self.settings = self.settings.normalized();
+                self.persist_settings();
+                self.broadcast_settings();
+                if !enabled {
+                    self.drop_warm();
+                }
+            }
+            UiCommand::SetAutoplayNext(enabled) => {
+                self.settings.autoplay_next = enabled;
+                self.settings = self.settings.normalized();
+                self.persist_settings();
+                self.broadcast_settings();
+            }
+            UiCommand::PlayHistory(aweme_id) => {
+                self.nav_gen = self.nav_gen.wrapping_add(1);
+                let gen = self.nav_gen;
+                self.retry_context = None;
+                self.pending_advance = None;
+                self.queued_history = Some((aweme_id, gen));
+            }
+            UiCommand::RemoveHistory(aweme_id) => {
+                let _ = self.history.remove(&aweme_id);
+                self.emit_history();
+            }
+            UiCommand::ClearHistory => {
+                let _ = self.history.clear();
+                self.emit_history();
+            }
+            UiCommand::ReloadFeed => self.cmd_reload_feed(),
+            UiCommand::Shutdown => return true,
+        }
+        false
+    }
+
+    fn cmd_play_pause(&mut self) {
+        if self.current.is_none() {
+            return;
+        }
+        if self.ended {
+            if let Some(cur) = self.current.as_mut() {
+                cur.player.send(PlayerCommand::Seek(0));
+                cur.player.send(PlayerCommand::Play);
+                cur.last_position_ms = 0;
+            }
+            self.ended = false;
+            self.playing = true;
+            self.emit_playback_state();
+            return;
+        }
+        if self.playing {
+            if let Some(cur) = self.current.as_mut() {
+                cur.player.send(PlayerCommand::Pause);
+            }
+            self.playing = false;
+            self.save_current_now();
+            self.emit_playback_state();
+        } else {
+            if let Some(cur) = self.current.as_mut() {
+                cur.player.send(PlayerCommand::Play);
+            }
+            self.playing = true;
+            self.emit_playback_state();
+        }
+    }
+
+    fn cmd_seek(&mut self, target_ms: i64) {
+        let target = target_ms.max(0);
+        let was_ended = self.ended;
+        if let Some(cur) = self.current.as_mut() {
+            cur.player.send(PlayerCommand::Seek(target));
+            cur.last_position_ms = target;
+        } else {
+            return;
+        }
+        if was_ended {
+            self.ended = false;
+            self.playing = true;
+            self.emit_playback_state();
+        }
+    }
+
+    fn cmd_next_prev(&mut self, dir: i32, cmd_at: Instant) {
+        if let Some(idx) = self.next_index(dir) {
+            self.switch_to_index(idx, cmd_at, true, true);
+            return;
+        }
+        // 队列该方向没有可播条目：记录待推进方向并拉取下一页。
+        self.pending_advance = Some(dir);
+        if !self.fetch_pending && !self.reload_queued {
+            self.start_feed_fetch();
+        }
+    }
+
+    fn cmd_reload_feed(&mut self) {
+        self.nav_gen = self.nav_gen.wrapping_add(1);
+        self.retry_context = None;
+        self.queued_history = None;
+        self.pending_advance = None;
+        self.save_and_stop_current();
+        self.drop_warm();
+        self.all_items.clear();
+        self.items.clear();
+        self.current_index = None;
+        self.next_refresh_index = 1;
+        self.auto_fetch_blocked = false;
+        self.prefetch_retry_after = None;
+        if self.fetch_pending {
+            self.reload_queued = true;
+        } else {
+            self.start_feed_fetch();
+        }
+    }
+
+    fn apply_quality_change(&mut self) {
+        let Some((item, quality, position_ms, retried)) = self.current.as_ref().map(|c| {
+            (
+                c.item.clone(),
+                c.selected_quality.clone(),
+                c.last_position_ms,
+                c.retried,
+            )
+        }) else {
+            return;
+        };
+        let new_quality = item
+            .select(&self.settings.quality, false)
+            .map(|(_, _, name)| name);
+        if new_quality.as_deref() == Some(quality.as_str()) {
+            return;
+        }
+        self.drop_warm();
+        let Some(cur) = self.current.take() else {
+            return;
+        };
+        save_progress(
+            &self.history,
+            &self.evt_tx,
+            &cur.item,
+            cur.duration_ms,
+            cur.last_position_ms,
+        );
+        cur.player.send(PlayerCommand::Stop);
+        drop(cur.player);
+        self.playing = false;
+        self.ended = false;
+        self.pending_switch = None;
+        let idx = self.current_index;
+        self.begin_play(item, idx, position_ms, retried, None);
+    }
+
+    fn save_current_now(&mut self) {
+        let Some((item, duration_ms, position_ms)) = self
+            .current
+            .as_ref()
+            .map(|c| (c.item.clone(), c.duration_ms, c.last_position_ms))
+        else {
+            return;
+        };
+        if save_progress(&self.history, &self.evt_tx, &item, duration_ms, position_ms) {
+            if let Some(cur) = self.current.as_mut() {
+                cur.last_saved_at = Instant::now();
+            }
+        }
+    }
+
+    fn save_and_stop_current(&mut self) {
+        if let Some(cur) = self.current.take() {
+            save_progress(
+                &self.history,
+                &self.evt_tx,
+                &cur.item,
+                cur.duration_ms,
+                cur.last_position_ms,
+            );
+            cur.player.send(PlayerCommand::Stop);
+            drop(cur.player);
+        }
+        self.playing = false;
+        self.ended = false;
+        self.pending_switch = None;
+    }
+
+    // --- 队列 / 选片 ---------------------------------------------------------
+
+    fn start_ms_for(&self, item: &FeedItem) -> i64 {
+        let entry = self.history.get(&item.id).ok().flatten();
+        resume_position_ms(entry.as_ref())
+    }
+
+    fn first_playable_index(&self) -> Option<usize> {
+        self.items.iter().position(|it| !it.is_live)
+    }
+
+    fn next_index(&self, dir: i32) -> Option<usize> {
+        if let Some(idx) = self.current_index {
+            next_playable_index(&self.items, idx, dir)
+        } else if dir > 0 {
+            self.first_playable_index()
+        } else {
+            None
+        }
+    }
+
+    fn remaining_playable(&self) -> usize {
+        let start = self.current_index.map(|i| i + 1).unwrap_or(0);
+        self.items
+            .iter()
+            .skip(start)
+            .filter(|it| !it.is_live)
+            .count()
+    }
+
+    fn upsert_all_item(&mut self, item: FeedItem) {
+        if let Some(pos) = self.all_items.iter().position(|it| it.id == item.id) {
+            self.all_items[pos] = item;
+        } else {
+            self.all_items.push(item);
+        }
+    }
+
+    /// 按当前过滤设置从 `all_items` 重建 `items`，并保留当前条目在队列中的位置。
+    fn rebuild_queue(&mut self, keep_id: Option<&str>) {
+        let current_id = keep_id
+            .map(str::to_string)
+            .or_else(|| self.current.as_ref().map(|c| c.item.id.clone()))
+            .or_else(|| {
+                self.current_index
+                    .and_then(|i| self.items.get(i).map(|it| it.id.clone()))
+            });
+        let mut filtered = filter_items(
+            self.all_items.clone(),
+            self.settings.filter_commerce,
+            self.settings.skip_live,
+        );
+        if let Some(id) = current_id.as_deref() {
+            if !filtered.iter().any(|it| it.id == id) {
+                if let Some(raw_pos) = self.all_items.iter().position(|it| it.id == id) {
+                    let item = self.all_items[raw_pos].clone();
+                    let insert_at = self.all_items[..raw_pos]
+                        .iter()
+                        .filter(|it| {
+                            keep_item(it, self.settings.filter_commerce, self.settings.skip_live)
+                        })
+                        .count();
+                    filtered.insert(insert_at.min(filtered.len()), item);
+                }
+            }
+        }
+        self.items = filtered;
+        self.current_index = current_id.and_then(|id| self.items.iter().position(|it| it.id == id));
+    }
+
+    fn switch_to_index(&mut self, idx: usize, cmd_at: Instant, allow_warm: bool, log_switch: bool) {
+        let Some(target) = self.items.get(idx).cloned() else {
+            return;
+        };
+        if target.is_live {
+            eprintln!("skip live item");
+            return;
+        }
+        self.nav_gen = self.nav_gen.wrapping_add(1);
+        self.retry_context = None;
+        self.queued_history = None;
+        self.pending_advance = None;
+        if allow_warm && self.warm.as_ref().is_some_and(|w| w.item.id == target.id) {
+            if let Some(warm) = self.warm.take() {
+                self.promote_warm(idx, cmd_at, warm, log_switch);
+                return;
+            }
+        }
+        self.drop_warm();
+        self.save_and_stop_current();
+        let start_ms = self.start_ms_for(&target);
+        let switch_at = if log_switch { Some(cmd_at) } else { None };
+        self.begin_play(target, Some(idx), start_ms, false, switch_at);
+    }
+
+    fn begin_play(
+        &mut self,
+        item: FeedItem,
+        idx: Option<usize>,
+        start_ms: i64,
+        retried: bool,
+        switch_cmd_at: Option<Instant>,
+    ) {
+        if item.is_live {
+            self.fail_playback(idx, "直播暂不支持播放".to_string());
+            return;
+        }
+        let Some((url, backups, selected_quality)) = item.select(&self.settings.quality, false)
+        else {
+            self.on_play_failed(
+                item,
+                idx,
+                start_ms,
+                retried,
+                "没有可播放的清晰度地址".to_string(),
+            );
+            return;
+        };
+        let mut upstreams = Vec::with_capacity(1 + backups.len());
+        upstreams.push(url);
+        upstreams.extend(backups);
+        let opts = PlayerOptions {
+            upstreams,
+            referer: REFERER.to_string(),
+            start_ms,
+            rate: self.settings.default_rate,
+            volume: self.settings.volume,
+            muted: self.settings.muted,
+            autoplay: true,
+            // 单集循环由编排层在 Ended 时处理，保证 ToggleLoop 即时生效。
+            loop_one: false,
+        };
+        match Player::start(&self.proxy, opts) {
+            Ok(player) => {
+                let now = Instant::now();
+                let duration_ms = item.duration_ms;
+                self.current = Some(CurrentPlayback {
+                    item,
+                    player,
+                    retried,
+                    last_position_ms: start_ms,
+                    last_saved_at: now,
+                    started_at: now,
+                    selected_quality,
+                    meta: None,
+                    video_started_sent: false,
+                    duration_ms,
+                    resumed_from_ms: start_ms,
+                });
+                if let Some(i) = idx {
+                    self.current_index = Some(i);
+                }
+                self.playing = true;
+                self.ended = false;
+                self.pending_switch = switch_cmd_at;
+                self.emit_playback_state();
+            }
+            Err(e) => {
+                self.on_play_failed(item, idx, start_ms, retried, format!("起播失败: {e}"));
+            }
+        }
+    }
+
+    fn fail_playback(&mut self, idx: Option<usize>, msg: String) {
+        if let Some(i) = idx {
+            self.current_index = Some(i);
+        }
+        self.playing = false;
+        self.ended = false;
+        self.pending_switch = None;
+        self.retry_context = None;
+        let _ = self.evt_tx.send(CoreEvent::Error(msg));
+        self.emit_playback_state();
+    }
+
+    fn on_play_failed(
+        &mut self,
+        item: FeedItem,
+        idx: Option<usize>,
+        position_ms: i64,
+        retried: bool,
+        msg: String,
+    ) {
+        self.pending_switch = None;
+        self.playing = false;
+        self.ended = false;
+        if let Some(i) = idx {
+            self.current_index = Some(i);
+        }
+        match retry_action(retried) {
+            RetryAction::RefreshDetail => {
+                // 第一次失败：后台拉取详情刷新 URL，成功后从 position_ms 重试一次。
+                self.retry_context = Some((item.id, position_ms));
+                self.emit_playback_state();
+            }
+            RetryAction::Fail => {
+                self.retry_context = None;
+                let _ = self.evt_tx.send(CoreEvent::Error(msg));
+                self.emit_playback_state();
+            }
+        }
+    }
+
+    fn handle_player_error(&mut self, msg: String) {
+        let Some(cur) = self.current.take() else {
+            return;
+        };
+        save_progress(
+            &self.history,
+            &self.evt_tx,
+            &cur.item,
+            cur.duration_ms,
+            cur.last_position_ms,
+        );
+        cur.player.send(PlayerCommand::Stop);
+        drop(cur.player);
+        let idx = self.current_index;
+        let position_ms = cur.last_position_ms;
+        let retried = cur.retried;
+        let item = cur.item;
+        self.on_play_failed(item, idx, position_ms, retried, format!("播放失败: {msg}"));
+    }
+
+    fn promote_warm(&mut self, idx: usize, cmd_at: Instant, warm: WarmSlot, log_switch: bool) {
+        let WarmSlot {
+            item,
+            player,
+            first_frame,
+            meta,
+            started_at,
+        } = warm;
+        let selected_quality = item
+            .select(&self.settings.quality, false)
+            .map(|(_, _, name)| name)
+            .unwrap_or_else(|| "智能".to_string());
+        let start_ms = self.start_ms_for(&item);
+        let old = self.current.take();
+        if let Some(cur) = old.as_ref() {
+            save_progress(
+                &self.history,
+                &self.evt_tx,
+                &cur.item,
+                cur.duration_ms,
+                cur.last_position_ms,
+            );
+            cur.player.send(PlayerCommand::Stop);
+        }
+        let now = Instant::now();
+        let duration_ms = if meta.duration_ms > 0 {
+            meta.duration_ms
+        } else {
+            item.duration_ms
+        };
+        let cur = CurrentPlayback {
+            item,
+            player,
+            retried: false,
+            last_position_ms: start_ms,
+            last_saved_at: now,
+            started_at: now,
+            selected_quality: selected_quality.clone(),
+            meta: Some(meta.clone()),
+            video_started_sent: true,
+            duration_ms,
+            resumed_from_ms: start_ms,
+        };
+        // 预热期间以静音 0 音量运行，晋级时恢复当前设置再起播。
+        cur.player
+            .send(PlayerCommand::SetRate(self.settings.default_rate));
+        cur.player
+            .send(PlayerCommand::SetVolume(self.settings.volume));
+        cur.player
+            .send(PlayerCommand::SetMuted(self.settings.muted));
+        cur.player.send(PlayerCommand::Play);
+        let hardware = first_frame.from_dxgi_surface;
+        let started = video_started_event(
+            &cur.item,
+            cur.meta.as_ref(),
+            &selected_quality,
+            start_ms,
+            hardware,
+        );
+        self.current = Some(cur);
+        self.current_index = Some(idx);
+        self.playing = true;
+        self.ended = false;
+        self.pending_switch = None;
+        self.retry_context = None;
+        let _ = self.evt_tx.send(started);
+        let _ = self.evt_tx.send(CoreEvent::Frame(first_frame));
+        self.emit_playback_state();
+        if log_switch {
+            let elapsed = cmd_at.elapsed();
+            eprintln!(
+                "switch_ms={} warm=true warm_age_ms={}",
+                elapsed.as_millis(),
+                started_at.elapsed().as_millis()
+            );
+        }
+        drop(old);
+    }
+
+    // --- 当前播放器事件 -----------------------------------------------------
+
+    fn poll_current(&mut self) {
+        loop {
+            let evt = self.current.as_ref().and_then(|c| c.player.try_recv());
+            let Some(evt) = evt else {
+                break;
+            };
+            match evt {
+                PlayerEvent::Ready(meta) => {
+                    if let Some(cur) = self.current.as_mut() {
+                        if meta.duration_ms > 0 {
+                            cur.duration_ms = meta.duration_ms;
+                        }
+                        cur.meta = Some(meta);
+                    }
+                }
+                PlayerEvent::Frame(frame) => self.handle_frame(frame),
+                PlayerEvent::Progress {
+                    position_ms,
+                    duration_ms,
+                } => self.handle_progress(position_ms, duration_ms),
+                PlayerEvent::Ended => self.handle_ended(),
+                PlayerEvent::Error(msg) => self.handle_player_error(msg),
+            }
+        }
+    }
+
+    fn handle_frame(&mut self, frame: VideoFrame) {
+        let Some(cur) = self.current.as_ref() else {
+            return;
+        };
+        let started_event = if cur.video_started_sent {
+            None
+        } else {
+            Some(video_started_event(
+                &cur.item,
+                cur.meta.as_ref(),
+                &cur.selected_quality,
+                cur.resumed_from_ms,
+                frame.from_dxgi_surface,
+            ))
+        };
+        let mut switch_log = None;
+        if let Some(ev) = started_event {
+            if let Some(cur) = self.current.as_mut() {
+                cur.video_started_sent = true;
+            }
+            if let Some(cmd_at) = self.pending_switch.take() {
+                let since_player = self
+                    .current
+                    .as_ref()
+                    .map(|c| c.started_at.elapsed())
+                    .unwrap_or_default();
+                switch_log = Some((cmd_at.elapsed(), since_player));
+            }
+            let _ = self.evt_tx.send(ev);
+        }
+        let _ = self.evt_tx.send(CoreEvent::Frame(Arc::new(frame)));
+        if let Some((elapsed, since_player)) = switch_log {
+            eprintln!(
+                "switch_ms={} warm=false first_frame_ms={}",
+                elapsed.as_millis(),
+                since_player.as_millis()
+            );
+        }
+    }
+
+    fn handle_progress(&mut self, position_ms: i64, duration_ms: i64) {
+        if let Some(cur) = self.current.as_mut() {
+            cur.last_position_ms = position_ms;
+            if duration_ms > 0 {
+                cur.duration_ms = duration_ms;
+            }
+        }
+        let _ = self.evt_tx.send(CoreEvent::Progress {
+            position_ms,
+            duration_ms,
+        });
+        let due = self
+            .current
+            .as_ref()
+            .is_some_and(|c| c.last_saved_at.elapsed() >= PROGRESS_SAVE_INTERVAL);
+        if due {
+            if let Some((item, dur)) = self
+                .current
+                .as_ref()
+                .map(|c| (c.item.clone(), c.duration_ms))
+            {
+                if save_progress(&self.history, &self.evt_tx, &item, dur, position_ms) {
+                    if let Some(cur) = self.current.as_mut() {
+                        cur.last_saved_at = Instant::now();
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_ended(&mut self) {
+        if self.current.is_none() {
+            return;
+        }
+        if let Some(cur) = self.current.as_mut() {
+            let dur = if cur.duration_ms > 0 {
+                cur.duration_ms
+            } else {
+                cur.item.duration_ms
+            };
+            if dur > 0 {
+                cur.last_position_ms = dur;
+            }
+        }
+        if let Some((item, dur, pos)) = self
+            .current
+            .as_ref()
+            .map(|c| (c.item.clone(), c.duration_ms, c.last_position_ms))
+        {
+            save_progress(&self.history, &self.evt_tx, &item, dur, pos);
+        }
+        if let Some(cur) = self.current.as_mut() {
+            cur.last_saved_at = Instant::now();
+        }
+        if self.settings.loop_one {
+            if let Some(cur) = self.current.as_mut() {
+                cur.player.send(PlayerCommand::Seek(0));
+                cur.player.send(PlayerCommand::Play);
+                cur.last_position_ms = 0;
+            }
+            self.ended = false;
+            self.playing = true;
+            self.emit_playback_state();
+            return;
+        }
+        self.ended = true;
+        self.playing = false;
+        self.emit_playback_state();
+        if self.settings.autoplay_next {
+            if let Some(idx) = self.next_index(1) {
+                self.switch_to_index(idx, Instant::now(), true, true);
+            } else {
+                self.pending_advance = Some(1);
+                if !self.fetch_pending && !self.reload_queued && !self.auto_fetch_blocked {
+                    self.start_feed_fetch();
+                }
+            }
+        }
+    }
+
+    // --- 推荐流抓取 ---------------------------------------------------------
+
+    fn start_feed_fetch(&mut self) {
+        if self.fetch_pending {
+            return;
+        }
+        let refresh_index = self.next_refresh_index;
+        self.next_refresh_index = self.next_refresh_index.saturating_add(1);
+        let cfg = self.config_dir.clone();
+        let (tx, rx) = mpsc::channel::<Result<Vec<FeedItem>, String>>();
+        let spawned = thread::Builder::new()
+            .name("mydouyin-feed".to_string())
+            .spawn(move || {
+                let mut client = DouyinClient::new(DEFAULT_PROFILE, cfg);
+                let extra = feed_query(refresh_index);
+                let result = client
+                    .get_raw(FEED_PATH, &extra)
+                    .and_then(|bytes| parse_feed(&bytes))
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(result);
+            });
+        match spawned {
+            Ok(_) => {
+                self.fetch_pending = true;
+                self.fetch_rx = Some(rx);
+            }
+            Err(e) => {
+                self.auto_fetch_blocked = true;
+                let _ = self
+                    .evt_tx
+                    .send(CoreEvent::Error(format!("抓取线程启动失败: {e}")));
+            }
+        }
+    }
+
+    fn poll_fetch(&mut self) {
+        let Some(rx) = self.fetch_rx.as_ref() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(result) => {
+                self.fetch_rx = None;
+                self.fetch_pending = false;
+                if self.reload_queued {
+                    self.reload_queued = false;
+                    self.start_feed_fetch();
+                    return;
+                }
+                self.handle_feed_result(result);
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                self.fetch_rx = None;
+                self.fetch_pending = false;
+                if self.reload_queued {
+                    self.reload_queued = false;
+                    self.start_feed_fetch();
+                    return;
+                }
+                self.handle_feed_result(Err("推荐流工作线程异常退出".to_string()));
+            }
+        }
+    }
+
+    fn handle_feed_result(&mut self, result: Result<Vec<FeedItem>, String>) {
+        match result {
+            Ok(raw) => {
+                let mut added = 0usize;
+                for item in raw {
+                    if !self.all_items.iter().any(|x| x.id == item.id) {
+                        self.all_items.push(item);
+                        added += 1;
+                    }
+                }
+                // 空页/全是重复页时暂停自动补页，避免 refresh_index 空转。
+                self.auto_fetch_blocked = added == 0;
+                self.rebuild_queue(None);
+                self.after_queue_change();
+            }
+            Err(e) => {
+                self.auto_fetch_blocked = true;
+                let _ = self
+                    .evt_tx
+                    .send(CoreEvent::Error(format!("推荐流加载失败: {e}")));
+            }
+        }
+    }
+
+    fn after_queue_change(&mut self) {
+        if let Some(dir) = self.pending_advance.take() {
+            if let Some(idx) = self.next_index(dir) {
+                self.switch_to_index(idx, Instant::now(), true, true);
+                return;
+            }
+        }
+        if self.current.is_none() && self.current_index.is_none() && self.retry_context.is_none() {
+            if let Some(idx) = self.first_playable_index() {
+                self.switch_to_index(idx, Instant::now(), false, false);
+                return;
+            }
+        }
+        if self.ended && self.settings.autoplay_next && self.current.is_some() {
+            if let Some(idx) = self.next_index(1) {
+                self.switch_to_index(idx, Instant::now(), true, true);
+            }
+        }
+    }
+
+    fn maybe_fetch_more(&mut self) {
+        if self.fetch_pending || self.reload_queued || self.auto_fetch_blocked {
+            return;
+        }
+        if self.remaining_playable() <= LOW_QUEUE_WATERMARK {
+            self.start_feed_fetch();
+        }
+    }
+
+    // --- 预热（预取） -------------------------------------------------------
+
+    fn maybe_start_prefetch(&mut self) {
+        if !self.settings.prefetch || self.warm.is_some() || self.warm_pending {
+            return;
+        }
+        if self.retry_context.is_some() || self.detail_inflight.is_some() {
+            return;
+        }
+        if let Some(t) = self.prefetch_retry_after {
+            if Instant::now() < t {
+                return;
+            }
+            self.prefetch_retry_after = None;
+        }
+        let Some(cur) = self.current.as_ref() else {
+            return;
+        };
+        if !cur.video_started_sent || self.ended {
+            return;
+        }
+        let Some(idx) = self.next_index(1) else {
+            return;
+        };
+        let Some(target) = self.items.get(idx).cloned() else {
+            return;
+        };
+        if target.is_live {
+            return;
+        }
+        let Some((url, backups, _)) = target.select(&self.settings.quality, false) else {
+            return;
+        };
+        let start_ms = self.start_ms_for(&target);
+        let mut upstreams = Vec::with_capacity(1 + backups.len());
+        upstreams.push(url);
+        upstreams.extend(backups);
+        let opts = PlayerOptions {
+            upstreams,
+            referer: REFERER.to_string(),
+            start_ms,
+            rate: self.settings.default_rate,
+            // 预热期间静音 0 音量：为取首帧短暂 Play 时不会出声。
+            volume: 0.0,
+            muted: true,
+            autoplay: false,
+            loop_one: false,
+        };
+        let proxy = self.proxy.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.warm_cancel = cancel.clone();
+        let (tx, rx) = mpsc::channel::<Result<WarmSlot, String>>();
+        let item = target;
+        let spawned = thread::Builder::new()
+            .name("mydouyin-warm".to_string())
+            .spawn(move || {
+                let result = build_warm(proxy, opts, item, cancel);
+                let _ = tx.send(result);
+            });
+        match spawned {
+            Ok(_) => {
+                self.warm_pending = true;
+                self.warm_rx = Some(rx);
+            }
+            Err(e) => {
+                eprintln!("prefetch thread spawn failed: {e}");
+                self.prefetch_retry_after = Some(Instant::now() + PREFETCH_BACKOFF);
+            }
+        }
+    }
+
+    fn poll_warm(&mut self) {
+        if let Some(rx) = self.warm_rx.as_ref() {
+            let result = match rx.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some(Err("预热工作线程异常退出".to_string())),
+            };
+            if let Some(result) = result {
+                self.warm_pending = false;
+                self.warm_rx = None;
+                match result {
+                    Ok(slot) => {
+                        let still_next = self
+                            .next_index(1)
+                            .and_then(|i| self.items.get(i))
+                            .is_some_and(|it| it.id == slot.item.id);
+                        if self.settings.prefetch
+                            && self.warm.is_none()
+                            && still_next
+                            && self.current.is_some()
+                        {
+                            self.warm = Some(slot);
+                        }
+                        // 否则 slot 被 drop（含取消/过期）。
+                    }
+                    Err(_) => {
+                        eprintln!("prefetch failed");
+                        self.prefetch_retry_after = Some(Instant::now() + PREFETCH_BACKOFF);
+                    }
+                }
+            }
+        }
+        let mut drop_it = false;
+        if let Some(warm) = self.warm.as_ref() {
+            while let Some(evt) = warm.player.try_recv() {
+                if matches!(evt, PlayerEvent::Error(_)) {
+                    drop_it = true;
+                }
+            }
+        }
+        if drop_it {
+            self.drop_warm();
+            self.prefetch_retry_after = Some(Instant::now() + PREFETCH_BACKOFF);
+        }
+    }
+
+    fn drop_warm(&mut self) {
+        if let Some(warm) = self.warm.take() {
+            drop(warm);
+        }
+        if self.warm_pending {
+            self.warm_cancel.store(true, Ordering::Relaxed);
+            self.warm_pending = false;
+            self.warm_rx = None;
+        }
+    }
+
+    // --- 详情抓取与重试 -----------------------------------------------------
+
+    fn maybe_start_detail(&mut self) {
+        if self.detail_inflight.is_some() {
+            return;
+        }
+        if let Some((item_id, _position_ms)) = self.retry_context.clone() {
+            let kind = DetailKind::Retry {
+                item_id: item_id.clone(),
+            };
+            self.spawn_detail(kind, &item_id);
+            return;
+        }
+        if let Some((aweme_id, gen)) = self.queued_history.take() {
+            self.spawn_detail(DetailKind::PlayHistory { gen }, &aweme_id);
+        }
+    }
+
+    fn spawn_detail(&mut self, kind: DetailKind, aweme_id: &str) {
+        let cfg = self.config_dir.clone();
+        let id_thread = aweme_id.to_string();
+        let (tx, rx) = mpsc::channel::<(String, Result<FeedItem, String>)>();
+        let spawned = thread::Builder::new()
+            .name("mydouyin-detail".to_string())
+            .spawn(move || {
+                let mut client = DouyinClient::new(DEFAULT_PROFILE, cfg);
+                let result = client.fetch_detail(&id_thread).map_err(|e| e.to_string());
+                let _ = tx.send((id_thread, result));
+            });
+        match spawned {
+            Ok(_) => {
+                self.detail_inflight = Some(kind);
+                self.detail_rx = Some(rx);
+            }
+            Err(e) => {
+                match &kind {
+                    DetailKind::Retry { item_id } => {
+                        if self
+                            .retry_context
+                            .as_ref()
+                            .is_some_and(|(id, _)| id == item_id)
+                        {
+                            self.retry_context = None;
+                        }
+                    }
+                    DetailKind::PlayHistory { .. } => {}
+                }
+                let _ = self
+                    .evt_tx
+                    .send(CoreEvent::Error(format!("详情线程启动失败: {e}")));
+            }
+        }
+    }
+
+    fn poll_detail(&mut self) {
+        let Some(rx) = self.detail_rx.as_ref() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok((aweme_id, result)) => {
+                self.detail_rx = None;
+                let kind = self.detail_inflight.take();
+                self.handle_detail_result(aweme_id, result, kind);
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                self.detail_rx = None;
+                let kind = self.detail_inflight.take();
+                self.handle_detail_disconnected(kind);
+            }
+        }
+    }
+
+    fn handle_detail_result(
+        &mut self,
+        aweme_id: String,
+        result: Result<FeedItem, String>,
+        kind: Option<DetailKind>,
+    ) {
+        match kind {
+            Some(DetailKind::Retry { item_id }) => {
+                let Some((ctx_id, position_ms)) = self.retry_context.clone() else {
+                    return;
+                };
+                if ctx_id != item_id || item_id != aweme_id {
+                    return;
+                }
+                self.retry_context = None;
+                match result {
+                    Ok(item) => {
+                        self.upsert_all_item(item.clone());
+                        self.rebuild_queue(Some(&item.id));
+                        let idx = self.items.iter().position(|it| it.id == item.id);
+                        self.begin_play(item, idx, position_ms, true, None);
+                    }
+                    Err(e) => {
+                        let _ = self
+                            .evt_tx
+                            .send(CoreEvent::Error(format!("刷新详情失败: {e}")));
+                        self.playing = false;
+                        self.ended = false;
+                        self.pending_switch = None;
+                        self.emit_playback_state();
+                    }
+                }
+            }
+            Some(DetailKind::PlayHistory { gen }) => {
+                if gen != self.nav_gen {
+                    return;
+                }
+                match result {
+                    Ok(item) => self.play_history_item(item),
+                    Err(e) => {
+                        let _ = self
+                            .evt_tx
+                            .send(CoreEvent::Error(format!("加载视频详情失败: {e}")));
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn handle_detail_disconnected(&mut self, kind: Option<DetailKind>) {
+        match kind {
+            Some(DetailKind::Retry { item_id }) => {
+                if self
+                    .retry_context
+                    .as_ref()
+                    .is_some_and(|(id, _)| *id == item_id)
+                {
+                    self.retry_context = None;
+                    let _ = self.evt_tx.send(CoreEvent::Error(
+                        "刷新详情失败: 工作线程异常退出".to_string(),
+                    ));
+                    self.playing = false;
+                    self.ended = false;
+                    self.pending_switch = None;
+                    self.emit_playback_state();
+                }
+            }
+            Some(DetailKind::PlayHistory { gen }) if gen == self.nav_gen => {
+                let _ = self.evt_tx.send(CoreEvent::Error(
+                    "加载视频详情失败: 工作线程异常退出".to_string(),
+                ));
+            }
+            Some(DetailKind::PlayHistory { .. }) => {}
+            None => {}
+        }
+    }
+
+    fn play_history_item(&mut self, item: FeedItem) {
+        if item.is_live {
+            let _ = self
+                .evt_tx
+                .send(CoreEvent::Error("直播暂不支持播放".to_string()));
+            return;
+        }
+        if let Some(pos) = self.all_items.iter().position(|it| it.id == item.id) {
+            self.all_items[pos] = item.clone();
+        } else {
+            let insert_at = self
+                .current
+                .as_ref()
+                .and_then(|c| {
+                    self.all_items
+                        .iter()
+                        .position(|it| it.id == c.item.id)
+                        .map(|p| p + 1)
+                })
+                .unwrap_or(self.all_items.len());
+            self.all_items
+                .insert(insert_at.min(self.all_items.len()), item.clone());
+        }
+        self.rebuild_queue(Some(&item.id));
+        let Some(idx) = self.items.iter().position(|it| it.id == item.id) else {
+            return;
+        };
+        self.switch_to_index(idx, Instant::now(), true, false);
+    }
+
+    // --- 生命周期 -----------------------------------------------------------
+
+    fn cleanup(&mut self) {
+        if let Some(cur) = self.current.take() {
+            save_progress(
+                &self.history,
+                &self.evt_tx,
+                &cur.item,
+                cur.duration_ms,
+                cur.last_position_ms,
+            );
+            cur.player.send(PlayerCommand::Stop);
+            drop(cur.player);
+        }
+        self.drop_warm();
+        if let Err(e) = self.settings.save(&self.settings_path()) {
+            eprintln!("save settings failed: {e}");
+        }
+    }
+}
+
+/// 预热线程：以 `autoplay:false` 启动播放器，等待 `Ready`，随后短暂 Play 取得首帧并立即 Pause。
+/// 预热播放器创建时已静音且音量为 0，取帧过程不会出声；取消标志置位时丢弃播放器退出。
+fn build_warm(
+    proxy: Arc<MediaProxy>,
+    opts: PlayerOptions,
+    item: FeedItem,
+    cancel: Arc<AtomicBool>,
+) -> Result<WarmSlot, String> {
+    let player = Player::start(&proxy, opts).map_err(|e| e.to_string())?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err("cancelled".to_string());
+    }
+    let deadline = Instant::now() + WARM_WAIT_TIMEOUT;
+    let meta = loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("cancelled".to_string());
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err("warm ready timeout".to_string());
+        }
+        let wait = (deadline - now).min(META_TIMEOUT_POLL);
+        match player.recv_timeout(wait) {
+            Ok(PlayerEvent::Ready(meta)) => break meta,
+            Ok(PlayerEvent::Error(e)) => return Err(e),
+            Ok(PlayerEvent::Ended) => return Err("ended before ready".to_string()),
+            Ok(_) => {}
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return Err("player closed".to_string()),
+        }
+    };
+    // autoplay:false 的播放器不会主动解码帧：短暂 Play 取首帧后立即 Pause。
+    player.send(PlayerCommand::Play);
+    let first_frame = loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("cancelled".to_string());
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err("warm frame timeout".to_string());
+        }
+        let wait = (deadline - now).min(META_TIMEOUT_POLL);
+        match player.recv_timeout(wait) {
+            Ok(PlayerEvent::Frame(frame)) => break Arc::new(frame),
+            Ok(PlayerEvent::Error(e)) => return Err(e),
+            Ok(PlayerEvent::Ended) => return Err("ended before first frame".to_string()),
+            Ok(_) => {}
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return Err("player closed".to_string()),
+        }
+    };
+    player.send(PlayerCommand::Pause);
+    Ok(WarmSlot {
+        item,
+        player,
+        first_frame,
+        meta,
+        started_at: Instant::now(),
+    })
+}
+
+fn run_core(mut state: CoreState) {
+    let _ = state
+        .evt_tx
+        .send(CoreEvent::Settings(state.settings.clone()));
+    state.emit_history();
+    state.start_feed_fetch();
+    loop {
+        let mut shutdown = false;
+        loop {
+            match state.cmd_rx.try_recv() {
+                Ok(cmd) => {
+                    if state.handle_command(cmd) {
+                        shutdown = true;
+                    }
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    shutdown = true;
+                    break;
+                }
+            }
+        }
+        if shutdown {
+            break;
+        }
+        state.poll_current();
+        state.poll_warm();
+        state.poll_fetch();
+        state.poll_detail();
+        state.maybe_start_detail();
+        state.maybe_start_prefetch();
+        state.maybe_fetch_more();
+        thread::sleep(POLL_INTERVAL);
+    }
+    state.cleanup();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mydouyin_api::feed::{Quality, VideoCodec};
+
+    fn item(id: &str, is_live: bool, commerce: bool) -> FeedItem {
+        FeedItem {
+            id: id.to_string(),
+            desc: String::new(),
+            author: String::new(),
+            author_avatar: String::new(),
+            cover: String::new(),
+            play_url: if is_live {
+                String::new()
+            } else {
+                format!("https://v.example/{id}")
+            },
+            backup_urls: Vec::new(),
+            duration_ms: 0,
+            width: 0,
+            height: 0,
+            qualities: Vec::new(),
+            is_live,
+            live_room_id: None,
+            commerce,
+            likes: 0,
+            comments: 0,
+        }
+    }
+
+    fn ids(items: Vec<FeedItem>) -> Vec<String> {
+        items.into_iter().map(|it| it.id).collect()
+    }
+
+    #[test]
+    fn filter_items_respects_commerce_and_live_switches() {
+        let items = vec![
+            item("v1", false, false),
+            item("v2", false, true),
+            item("l1", true, false),
+            item("l2", true, true),
+        ];
+        assert_eq!(ids(filter_items(items.clone(), true, true)), vec!["v1"]);
+        assert_eq!(
+            ids(filter_items(items.clone(), false, true)),
+            vec!["v1", "v2"]
+        );
+        // skip_live=false 时直播条目保留（含标记为商单的直播卡片）。
+        assert_eq!(
+            ids(filter_items(items.clone(), true, false)),
+            vec!["v1", "l1", "l2"]
+        );
+        assert_eq!(
+            ids(filter_items(items, false, false)),
+            vec!["v1", "v2", "l1", "l2"]
+        );
+    }
+
+    #[test]
+    fn next_playable_index_skips_live_and_respects_bounds() {
+        let items = vec![
+            item("v1", false, false),
+            item("l1", true, false),
+            item("v2", false, false),
+            item("l2", true, false),
+        ];
+        assert_eq!(next_playable_index(&items, 0, 1), Some(2));
+        assert_eq!(next_playable_index(&items, 1, 1), Some(2));
+        assert_eq!(next_playable_index(&items, 2, 1), None);
+        assert_eq!(next_playable_index(&items, 3, 1), None);
+        assert_eq!(next_playable_index(&items, 2, -1), Some(0));
+        assert_eq!(next_playable_index(&items, 3, -1), Some(2));
+        assert_eq!(next_playable_index(&items, 0, -1), None);
+        assert_eq!(next_playable_index(&items, 0, 0), None);
+        assert_eq!(next_playable_index(&items, 99, 1), None);
+        assert_eq!(next_playable_index(&[], 0, 1), None);
+
+        let live_only = vec![item("l1", true, false), item("l2", true, false)];
+        assert_eq!(next_playable_index(&live_only, 0, 1), None);
+        assert_eq!(next_playable_index(&live_only, 1, -1), None);
+
+        // 起始位置本身直播且相邻条目可播。
+        let head_live = vec![item("l1", true, false), item("v2", false, false)];
+        assert_eq!(next_playable_index(&head_live, 0, 1), Some(1));
+    }
+
+    #[test]
+    fn retry_action_only_retries_once() {
+        assert_eq!(retry_action(false), RetryAction::RefreshDetail);
+        assert_eq!(retry_action(true), RetryAction::Fail);
+    }
+
+    #[test]
+    fn quality_names_dedup_preserves_order() {
+        let mut it = item("v", false, false);
+        it.qualities = vec![
+            Quality {
+                name: "1080P".into(),
+                codec: VideoCodec::H264,
+                url: "u".into(),
+                backup_urls: Vec::new(),
+                size: 1,
+                width: 1920,
+                height: 1080,
+            },
+            Quality {
+                name: "720P".into(),
+                codec: VideoCodec::H264,
+                url: "u".into(),
+                backup_urls: Vec::new(),
+                size: 1,
+                width: 1280,
+                height: 720,
+            },
+            Quality {
+                name: "1080P".into(),
+                codec: VideoCodec::H264,
+                url: "u".into(),
+                backup_urls: Vec::new(),
+                size: 1,
+                width: 1920,
+                height: 1080,
+            },
+        ];
+        assert_eq!(quality_names(&it), vec!["1080P", "720P"]);
+    }
+}

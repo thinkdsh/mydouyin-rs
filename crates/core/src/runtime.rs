@@ -18,13 +18,21 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use mydouyin_api::auth::SelfProfile;
 use mydouyin_api::client::DouyinClient;
 use mydouyin_api::comment::{
-    comments_query, parse_comments, parse_emojis, parse_replies, replies_query, COMMENTS_PATH,
-    EMOJI_PATH, REPLIES_PATH,
+    build_comment_publish_body, comments_query, parse_comments, parse_emojis,
+    parse_published_comment, parse_replies, replies_query, CommentImage, COMMENTS_PATH, EMOJI_PATH,
+    REPLIES_PATH,
 };
-pub use mydouyin_api::comment::{Comment, CommentPic, Emoji, PublishMention};
+pub use mydouyin_api::comment::{Comment, CommentPic, Emoji, PublishMention, PublishedComment};
 use mydouyin_api::feed::{parse_feed, FeedItem, FEED_PATH};
 use mydouyin_api::http::{ApiError, DEFAULT_PROFILE};
-use mydouyin_api::web::{WebPage, WebPageError, WriteReply, WriteRequest};
+use mydouyin_api::upload::{
+    parse_upload_auth, upload_comment_image, COMMENT_UPLOAD_AUTH_JS, IMAGEX_GATEWAY_DEFAULT,
+    MSG_UPLOAD_AUTH_NEED_LOGIN,
+};
+pub use mydouyin_api::upload::{
+    probe_image, ImageMeta, MAX_COMMENT_IMAGE_BYTES, MSG_IMAGE_EMPTY, MSG_IMAGE_TOO_LARGE,
+};
+use mydouyin_api::web::{WebPage, WebPageError, WritePriority, WriteReply, WriteRequest};
 use mydouyin_api::write_ops::{
     collect_request, comment_digg_request, follow_request, like_request,
 };
@@ -53,7 +61,8 @@ use crate::verify::{
 };
 pub use crate::verify::{CommentDraft, ImageAttachment, InteractionSnapshot, WriteContext};
 use crate::write::{
-    send_write, validate_follow_reply, PendingWrite, WriteFailure, WriteGate, DEFAULT_RETRY_DELAY,
+    send_comment_publish, send_write, validate_follow_reply, PendingWrite, WriteFailure, WriteGate,
+    DEFAULT_RETRY_DELAY, MSG_COMMENT_UNCONFIRMED,
 };
 
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
@@ -91,6 +100,18 @@ const MSG_WRITE_NEED_LOGIN: &str = "请先登录后再操作";
 /// 未登录时点击互动（点赞/收藏/关注）的固定提示（引导打开账号菜单）。
 pub const MSG_INTERACTION_NEED_LOGIN: &str =
     "请先登录后再操作（可在右上角账号菜单扫码或导入 Cookie）";
+/// 未登录发布评论的固定提示。
+pub const MSG_COMMENT_PUBLISH_NEED_LOGIN: &str = "请先登录后发表评论";
+/// 评论发布进行中的固定提示（同时用于防并发忽略新请求）。
+pub const MSG_COMMENT_PUBLISH_BUSY: &str = "正在发布评论…";
+/// 评论正文与图片均为空提示。
+pub const MSG_COMMENT_PUBLISH_EMPTY: &str = "请输入评论内容或添加图片";
+/// 评论发布缺少视频 ID 提示。
+pub const MSG_COMMENT_PUBLISH_NO_VIDEO: &str = "缺少视频 ID";
+/// 评论发布线程启动失败提示。
+const MSG_COMMENT_PUBLISH_SPAWN_FAILED: &str = "评论发布线程启动失败，请稍后重试";
+/// 获取传图凭证的单次 JS eval 超时。
+const UPLOAD_AUTH_TIMEOUT: Duration = Duration::from_secs(15);
 /// 同会话签名页正在关闭时的固定提示（阻止复用同一 WebView2 user_data_dir）。
 const MSG_PAGE_DRAINING: &str = "该账号页面正在关闭，请稍后重试";
 /// 登录/导入进行中提交写操作的固定提示。
@@ -192,6 +213,10 @@ pub enum UiCommand {
         comment_id: String,
         reply: bool,
     },
+    /// 发布评论/回复/带图评论（不自动重试；结果经 `CommentPublished`/`CommentPublishState` 回传）。
+    PublishComment {
+        draft: CommentDraft,
+    },
     /// 请求下载公共图片（头像/评论图/表情），不携带 Cookie。
     FetchImage {
         url: String,
@@ -284,6 +309,16 @@ pub enum CoreEvent {
         comment_id: String,
         liked: bool,
         likes: i64,
+    },
+    /// 评论发布成功（`comment.text` 为空时已用草稿文本兜底）。
+    CommentPublished {
+        video_id: String,
+        comment: PublishedComment,
+    },
+    /// 评论发布忙碌/提示状态（`busy=true` 时 UI 禁用发送；失败/手动重试时携带中文消息）。
+    CommentPublishState {
+        busy: bool,
+        message: Option<String>,
     },
     /// 公共图片下载结果（`bytes` 为空表示失败/非法 URL，供 UI 显示占位）。
     Image {
@@ -844,6 +879,84 @@ fn feed_query(refresh_index: u32) -> String {
     )
 }
 
+/// 校验并归一评论草稿（纯逻辑，可离线单测）：
+/// - 视频 ID 非空；正文去除首尾空白；
+/// - 正文与图片均为空 → 提示输入内容或添加图片；
+/// - 图片存在时要求非空、≤10MB 且魔数/尺寸可探测。
+///
+/// 登录/验证中/页面关闭中等运行期守卫由 `cmd_publish_comment` 负责。
+pub fn validate_comment_draft(draft: &CommentDraft) -> Result<CommentDraft, String> {
+    let video_id = draft.video_id.trim().to_string();
+    if video_id.is_empty() {
+        return Err(MSG_COMMENT_PUBLISH_NO_VIDEO.to_string());
+    }
+    let text = draft.text.trim().to_string();
+    if text.is_empty() && draft.image.is_none() {
+        return Err(MSG_COMMENT_PUBLISH_EMPTY.to_string());
+    }
+    if let Some(img) = &draft.image {
+        if img.data.is_empty() {
+            return Err(MSG_IMAGE_EMPTY.to_string());
+        }
+        if img.data.len() > MAX_COMMENT_IMAGE_BYTES {
+            return Err(MSG_IMAGE_TOO_LARGE.to_string());
+        }
+        probe_image(&img.data)?;
+    }
+    Ok(CommentDraft {
+        video_id,
+        text,
+        reply_id: draft.reply_id.clone(),
+        reply_to_reply_id: draft.reply_to_reply_id.clone(),
+        mentions: draft.mentions.clone(),
+        image: draft.image.clone(),
+    })
+}
+
+fn comment_publish_parse_error_message(err: &ApiError) -> String {
+    match err {
+        ApiError::StatusCode { code: 8, .. } => "抖音说没登录，请重新扫码登录".to_string(),
+        ApiError::Other(msg) => msg.clone(),
+        _ => MSG_COMMENT_UNCONFIRMED.to_string(),
+    }
+}
+
+/// 解析评论发布成功响应并兜底正文（纯逻辑）：`comment.text` 为空时使用草稿文本。
+pub fn published_comment_from_reply(
+    reply_text: &str,
+    draft_text: &str,
+) -> Result<PublishedComment, String> {
+    match parse_published_comment(reply_text.as_bytes()) {
+        Ok(mut published) => {
+            if published.text.is_empty() {
+                published.text = draft_text.to_string();
+            }
+            Ok(published)
+        }
+        Err(err) => Err(comment_publish_parse_error_message(&err)),
+    }
+}
+
+/// 评论发布失败中文摘要：Refused 保留服务端业务消息（非空时），Web 原样透出图片/页面错误。
+pub fn publish_failure_message(failure: &WriteFailure) -> String {
+    match failure {
+        WriteFailure::NeedLogin => "抖音说没登录，请重新扫码登录".to_string(),
+        WriteFailure::Refused { text, .. } if !text.trim().is_empty() => text.trim().to_string(),
+        WriteFailure::Refused { http, .. } => format!("抖音拒绝了评论（HTTP {http}）"),
+        WriteFailure::Web(msg) => msg.clone(),
+        other => write_failure_message(other),
+    }
+}
+
+/// 发布成功后是否需要重载评论区第一页（仅面板打开且当前展示同一视频）。
+pub fn should_reload_comments_after_publish(
+    comments_open: bool,
+    comments_video_id: &str,
+    published_video_id: &str,
+) -> bool {
+    comments_open && comments_video_id == published_video_id
+}
+
 fn video_started_event(
     item: &FeedItem,
     meta: Option<&PlayerMeta>,
@@ -1380,6 +1493,90 @@ fn discard_created_page(
     }
 }
 
+/// 传图凭证页面 eval 返回（`{http, text}`）。
+#[derive(serde::Deserialize)]
+struct UploadAuthReply {
+    http: u16,
+    #[serde(default)]
+    text: String,
+}
+
+/// 构造 ImageX 直传 HTTP client：独立、无 Cookie（reqwest 未启用 cookie store）、60s 超时，
+/// 不复用带账号 Cookie 的客户端。
+fn build_imagex_client() -> Result<reqwest::blocking::Client, String> {
+    reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(60))
+        .use_rustls_tls()
+        .build()
+        .map_err(|e| format!("图片上传客户端初始化失败：{}", e.without_url()))
+}
+
+/// 评论发布后台执行（在后台线程调用，不阻塞 core）：
+/// 1. 带图时：在写闸门下于签名页获取上传凭证（不缓存/不日志）→ 释放闸门 → 无 Cookie 的
+///    ImageX apply/upload/commit 三步直传（不跨 ImageX HTTP 持闸门）；
+/// 2. 构造发布表单 body → [`send_comment_publish`]（单次 eval，不自动重试）。
+#[allow(clippy::result_large_err)]
+fn run_comment_publish(
+    page: &dyn WebPage,
+    gate: &WriteGate,
+    draft: &CommentDraft,
+    user_id: &str,
+) -> Result<WriteReply, WriteFailure> {
+    let mut image: Option<CommentImage> = None;
+    if let Some(att) = &draft.image {
+        let meta = probe_image(&att.data).map_err(WriteFailure::Web)?;
+        let raw = {
+            let _guard = gate.lock(WritePriority::Interactive);
+            page.eval_js(COMMENT_UPLOAD_AUTH_JS, UPLOAD_AUTH_TIMEOUT)
+        }
+        .map_err(|e| WriteFailure::Web(format!("获取传图凭证失败：{e}")))?;
+        let reply: UploadAuthReply = serde_json::from_str(&raw)
+            .map_err(|_| WriteFailure::Web("传图凭证回复解析失败".to_string()))?;
+        if reply.http != 200 {
+            return Err(WriteFailure::Web(format!(
+                "获取传图凭证失败（HTTP {}）",
+                reply.http
+            )));
+        }
+        let auth = parse_upload_auth(reply.text.as_bytes()).map_err(|msg| {
+            if msg == MSG_UPLOAD_AUTH_NEED_LOGIN {
+                WriteFailure::NeedLogin
+            } else {
+                WriteFailure::Web(msg)
+            }
+        })?;
+        let client = build_imagex_client().map_err(WriteFailure::Web)?;
+        let file_name = if att.file_name.trim().is_empty() {
+            "comment.jpg"
+        } else {
+            att.file_name.as_str()
+        };
+        // 临时凭证只用于本次直传，不缓存、不打印（`UploadAuth` 的 Debug 已脱敏）。
+        let uploaded = upload_comment_image(
+            IMAGEX_GATEWAY_DEFAULT,
+            &client,
+            &auth,
+            &att.data,
+            file_name,
+            user_id,
+            meta,
+        )
+        .map_err(WriteFailure::Web)?;
+        image = Some(uploaded);
+    }
+    let body = build_comment_publish_body(
+        &draft.video_id,
+        &draft.text,
+        draft.reply_id.as_deref(),
+        draft.reply_to_reply_id.as_deref(),
+        &draft.mentions,
+        image.as_ref(),
+        draft.image.as_ref().is_some_and(|i| i.pasted),
+    );
+    send_comment_publish(page, gate, &body)
+}
+
 /// 后台页面关闭任务：关闭旧宿主（可能等待验证窗口结束/超时）并清除 draining。
 ///
 /// 使用 RAII 守卫：即使关闭过程 panic，也会按 token 清除 draining 并通知 core。
@@ -1608,6 +1805,8 @@ struct CoreState {
     comments_open: bool,
     /// 当前视频评论区状态（评论/回复/表情/评论赞 pending）。
     comments: CommentState,
+    /// 评论发布是否进行中（含图片上传与验证等待；防并发重复发布）。
+    comments_publish_busy: bool,
     /// 公共图片内存缓存（头像/评论图/表情）。
     image_cache: ImageCache,
     /// 正在下载/排队中的图片 URL 集合（同一 URL 并发去重）。
@@ -1695,6 +1894,7 @@ impl CoreState {
             interaction: None,
             comments_open: false,
             comments: CommentState::default(),
+            comments_publish_busy: false,
             image_cache: ImageCache::new(),
             image_inflight: HashSet::new(),
             image_queue: VecDeque::new(),
@@ -1815,6 +2015,21 @@ impl CoreState {
     }
 
     // --- 写操作 / 验证编排 / 页面缓存 --------------------------------------
+
+    /// 评论发布状态收尾：关闭 busy 并广播 `CommentPublishState`。
+    fn finish_publish_state(&mut self, message: Option<String>) {
+        self.comments_publish_busy = false;
+        let _ = self.evt_tx.send(CoreEvent::CommentPublishState {
+            busy: false,
+            message,
+        });
+    }
+
+    /// 发布前置校验/启动失败：关闭 busy、广播状态与 `Error`。
+    fn fail_publish_immediate(&mut self, message: String) {
+        self.finish_publish_state(Some(message.clone()));
+        let _ = self.evt_tx.send(CoreEvent::Error(message));
+    }
 
     fn cached_page(&self, session: &str) -> Option<Arc<WritePageHost>> {
         let reg = self.page_registry.lock().unwrap_or_else(|e| e.into_inner());
@@ -1960,7 +2175,13 @@ impl CoreState {
         };
         pending.cancel_token().store(true, Ordering::Relaxed);
         match pending {
-            PendingVerification::Write { ctx, .. } => self.rollback_write_context(&ctx),
+            PendingVerification::Write { ctx, .. } => {
+                let publish = matches!(ctx, WriteContext::PublishComment { .. });
+                self.rollback_write_context(&ctx);
+                if publish {
+                    self.finish_publish_state(Some("验证已取消".to_string()));
+                }
+            }
             PendingVerification::Read { .. } => {}
         }
         let _ = self.evt_tx.send(CoreEvent::VerifyState {
@@ -2407,6 +2628,7 @@ impl CoreState {
         ctx: WriteContext,
         result: Result<WriteReply, WriteFailure>,
     ) {
+        let is_publish = matches!(ctx, WriteContext::PublishComment { .. });
         if !write_result_applies(
             session,
             generation,
@@ -2418,6 +2640,9 @@ impl CoreState {
             // 后台线程可能在切换后为旧会话新建了缓存宿主：清理它，避免残留。
             if session != self.accounts.current {
                 self.close_page(session);
+            }
+            if is_publish {
+                self.finish_publish_state(Some(MSG_ACCOUNT_SWITCHED.to_string()));
             }
             let _ = self
                 .evt_tx
@@ -2456,8 +2681,15 @@ impl CoreState {
                 );
             }
             Err(failure) => {
-                let msg = write_failure_message(&failure);
+                let msg = if is_publish {
+                    publish_failure_message(&failure)
+                } else {
+                    write_failure_message(&failure)
+                };
                 self.rollback_write_context(&ctx);
+                if is_publish {
+                    self.finish_publish_state(Some(msg.clone()));
+                }
                 let _ = self.evt_tx.send(CoreEvent::Error(msg));
             }
         }
@@ -2474,8 +2706,12 @@ impl CoreState {
         url: Option<String>,
         pending: PendingWrite,
     ) {
+        let is_publish = matches!(ctx, WriteContext::PublishComment { .. });
         if self.pending_verify.is_some() {
             self.rollback_write_context(&ctx);
+            if is_publish {
+                self.finish_publish_state(Some(MSG_VERIFY_BUSY.to_string()));
+            }
             let _ = self
                 .evt_tx
                 .send(CoreEvent::Error(MSG_VERIFY_BUSY.to_string()));
@@ -2488,6 +2724,9 @@ impl CoreState {
                 active: false,
                 message: Some(msg.clone()),
             });
+            if is_publish {
+                self.finish_publish_state(Some(msg.clone()));
+            }
             let _ = self.evt_tx.send(CoreEvent::Error(msg));
             return;
         };
@@ -2551,6 +2790,9 @@ impl CoreState {
                     active: false,
                     message: Some(msg.clone()),
                 });
+                if is_publish {
+                    self.finish_publish_state(Some(msg.clone()));
+                }
                 let _ = self.evt_tx.send(CoreEvent::Error(msg));
             }
         }
@@ -2576,7 +2818,16 @@ impl CoreState {
         let PendingVerification::Write { request, .. } = pending else {
             return;
         };
-        let transition = verify_terminal_transition(request.kind, &outcome);
+        let is_publish = matches!(ctx, WriteContext::PublishComment { .. });
+        let mut transition = verify_terminal_transition(request.kind, &outcome);
+        if is_publish {
+            // 评论续接重发失败时优先展示业务消息（status_msg/未确认提示）。
+            if let VerifyOutcome::Resent(Err(failure)) = &outcome {
+                let msg = publish_failure_message(failure);
+                transition.message = Some(msg.clone());
+                transition.error = Some(msg);
+            }
+        }
         if !write_result_applies(
             session,
             generation,
@@ -2589,6 +2840,9 @@ impl CoreState {
                 active: false,
                 message: Some(MSG_ACCOUNT_SWITCHED.to_string()),
             });
+            if is_publish {
+                self.finish_publish_state(Some(MSG_ACCOUNT_SWITCHED.to_string()));
+            }
             return;
         }
         self.sync_session_cookies_async(session);
@@ -2597,7 +2851,7 @@ impl CoreState {
         }
         let _ = self.evt_tx.send(CoreEvent::VerifyState {
             active: false,
-            message: transition.message,
+            message: transition.message.clone(),
         });
         if transition.apply_success {
             if let VerifyOutcome::Resent(Ok(reply)) = outcome {
@@ -2605,6 +2859,10 @@ impl CoreState {
             }
         } else {
             self.rollback_write_context(&ctx);
+            if is_publish {
+                // 评论遇验证码（ManualRetry）或验证失败/未完成：草稿保留，解除 busy 并提示。
+                self.finish_publish_state(transition.message.clone());
+            }
         }
         if let Some(err) = transition.error {
             let _ = self.evt_tx.send(CoreEvent::Error(err));
@@ -2789,6 +3047,34 @@ impl CoreState {
                         liked,
                         likes,
                     });
+                }
+            }
+            return;
+        }
+        if let WriteContext::PublishComment { video_id, draft } = ctx {
+            match published_comment_from_reply(&reply.text, &draft.text) {
+                Ok(published) => {
+                    self.comments_publish_busy = false;
+                    let _ = self.evt_tx.send(CoreEvent::CommentPublishState {
+                        busy: false,
+                        message: None,
+                    });
+                    let _ = self.evt_tx.send(CoreEvent::CommentPublished {
+                        video_id: video_id.clone(),
+                        comment: published,
+                    });
+                    if should_reload_comments_after_publish(
+                        self.comments_open,
+                        &self.comments.video_id,
+                        video_id,
+                    ) {
+                        // 重新加载评论第一页，以便新发布的评论出现在列表中。
+                        self.open_comments_for(video_id);
+                    }
+                }
+                Err(msg) => {
+                    self.finish_publish_state(Some(msg.clone()));
+                    let _ = self.evt_tx.send(CoreEvent::Error(msg));
                 }
             }
             return;
@@ -3053,6 +3339,104 @@ impl CoreState {
         };
         let request = comment_digg_request(&video_id, comment_id, reply, change.desired);
         self.submit_write(ctx, request);
+    }
+
+    /// 发布评论/回复/带图评论：前置校验后启动后台线程（不阻塞 core）；发布期间忽略
+    /// 并发请求；图片上传与发布均不自动重试。
+    fn cmd_publish_comment(&mut self, draft: CommentDraft) {
+        if !self.has_login() {
+            self.fail_publish_immediate(MSG_COMMENT_PUBLISH_NEED_LOGIN.to_string());
+            return;
+        }
+        let draft = match validate_comment_draft(&draft) {
+            Ok(d) => d,
+            Err(msg) => {
+                self.fail_publish_immediate(msg);
+                return;
+            }
+        };
+        if self.comments_publish_busy {
+            // 发布进行中：忽略并提示，避免重复发帖。
+            let _ = self.evt_tx.send(CoreEvent::CommentPublishState {
+                busy: true,
+                message: Some(MSG_COMMENT_PUBLISH_BUSY.to_string()),
+            });
+            return;
+        }
+        if self.pending_verify.is_some() {
+            self.fail_publish_immediate(MSG_VERIFY_BUSY.to_string());
+            return;
+        }
+        if self.login_busy {
+            self.fail_publish_immediate(MSG_WRITE_LOGIN_BUSY.to_string());
+            return;
+        }
+        let session = self.accounts.current.clone();
+        if session.is_empty() || self.accounts.index_of(&session).is_none() {
+            self.fail_publish_immediate(MSG_COMMENT_PUBLISH_NEED_LOGIN.to_string());
+            return;
+        }
+        if self.session_draining(&session) {
+            self.fail_publish_immediate(MSG_PAGE_DRAINING.to_string());
+            return;
+        }
+        let user_id = self
+            .accounts
+            .list
+            .iter()
+            .find(|a| a.session == session)
+            .map(|a| a.uid.clone())
+            .unwrap_or_default();
+        self.comments_publish_busy = true;
+        let _ = self.evt_tx.send(CoreEvent::CommentPublishState {
+            busy: true,
+            message: Some(MSG_COMMENT_PUBLISH_BUSY.to_string()),
+        });
+        let ctx = WriteContext::PublishComment {
+            video_id: draft.video_id.clone(),
+            draft: draft.clone(),
+        };
+        let gate = self.write_gate.clone();
+        let tx = self.task_tx.clone();
+        let generation = self.account_generation;
+        let gen_shared = self.generation_shared.clone();
+        let registry = self.page_registry.clone();
+        let store = self.account_store.clone();
+        let cookie_pairs = self.stored_cookie_pairs(&session);
+        let session_thread = session.clone();
+        let ctx_thread = ctx.clone();
+        let spawned = thread::Builder::new()
+            .name("mydouyin-comment-publish".to_string())
+            .spawn(move || {
+                let stale = || gen_shared.load(Ordering::Relaxed) != generation;
+                let result = if stale() {
+                    Err(WriteFailure::Web(MSG_ACCOUNT_SWITCHED.to_string()))
+                } else {
+                    match ensure_page_shared(&registry, &store, &session_thread, &cookie_pairs) {
+                        Ok((page, _)) if !stale() => {
+                            run_comment_publish(page.as_ref(), &gate, &draft, &user_id)
+                        }
+                        Ok((page, created)) => {
+                            // 创建页面后账号已切换：新建页面在后台线程关闭。
+                            if created {
+                                discard_created_page(&registry, &session_thread, page);
+                            }
+                            Err(WriteFailure::Web(MSG_ACCOUNT_SWITCHED.to_string()))
+                        }
+                        Err(msg) => Err(WriteFailure::Web(msg)),
+                    }
+                };
+                let _ = tx.send(InternalEvent::WriteDone {
+                    session: session_thread,
+                    generation,
+                    ctx: ctx_thread,
+                    result,
+                });
+            });
+        if spawned.is_err() {
+            self.rollback_write_context(&ctx);
+            self.fail_publish_immediate(MSG_COMMENT_PUBLISH_SPAWN_FAILED.to_string());
+        }
     }
 
     fn cmd_fetch_image(&mut self, url: String) {
@@ -3855,6 +4239,7 @@ impl CoreState {
             UiCommand::ToggleCommentLike { comment_id, reply } => {
                 self.cmd_toggle_comment_like(&comment_id, reply)
             }
+            UiCommand::PublishComment { draft } => self.cmd_publish_comment(draft),
             UiCommand::FetchImage { url } => self.cmd_fetch_image(url),
             UiCommand::Shutdown => return true,
         }
@@ -6121,5 +6506,185 @@ mod tests {
             interaction_for_item(Some(&session), &second),
             snap("v2", false, false, 0, 3)
         );
+    }
+
+    fn png_header(w: u32, h: u32) -> Vec<u8> {
+        let mut v = vec![
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D', b'R',
+        ];
+        v.extend_from_slice(&w.to_be_bytes());
+        v.extend_from_slice(&h.to_be_bytes());
+        v
+    }
+
+    fn draft(text: &str, image: Option<ImageAttachment>) -> CommentDraft {
+        CommentDraft {
+            video_id: "v1".into(),
+            text: text.into(),
+            reply_id: None,
+            reply_to_reply_id: None,
+            mentions: Vec::new(),
+            image,
+        }
+    }
+
+    #[test]
+    fn validate_comment_draft_checks_video_text_and_image() {
+        // 空视频 ID。
+        let mut d = draft("hi", None);
+        d.video_id = "  ".into();
+        assert_eq!(
+            validate_comment_draft(&d).unwrap_err(),
+            MSG_COMMENT_PUBLISH_NO_VIDEO
+        );
+        // 文本与图片均为空。
+        let err = validate_comment_draft(&draft("   ", None)).unwrap_err();
+        assert_eq!(err, MSG_COMMENT_PUBLISH_EMPTY);
+        assert_eq!(MSG_COMMENT_PUBLISH_EMPTY, "请输入评论内容或添加图片");
+
+        // 正文去首尾空白，回复/提及字段保留。
+        let mut d = draft("  你好 @小明  ", None);
+        d.reply_id = Some("c1".into());
+        d.reply_to_reply_id = Some("c2".into());
+        d.mentions = vec![PublishMention {
+            user_id: "2".into(),
+            sec_uid: "sec-m".into(),
+            nickname: "小明".into(),
+        }];
+        let out = validate_comment_draft(&d).unwrap();
+        assert_eq!(out.text, "你好 @小明");
+        assert_eq!(out.reply_id.as_deref(), Some("c1"));
+        assert_eq!(out.reply_to_reply_id.as_deref(), Some("c2"));
+        assert_eq!(out.mentions.len(), 1);
+
+        // 仅图片（合法 PNG 头）允许空正文。
+        let img = ImageAttachment {
+            data: png_header(2, 3),
+            file_name: "a.png".into(),
+            pasted: true,
+        };
+        let out = validate_comment_draft(&draft("   ", Some(img.clone()))).unwrap();
+        assert_eq!(out.text, "");
+        assert_eq!(out.image, Some(img));
+
+        // 空图片内容。
+        let empty = ImageAttachment {
+            data: Vec::new(),
+            file_name: "a.png".into(),
+            pasted: false,
+        };
+        assert_eq!(
+            validate_comment_draft(&draft("hi", Some(empty))).unwrap_err(),
+            MSG_IMAGE_EMPTY
+        );
+        // 超过 10MB。
+        let big = ImageAttachment {
+            data: vec![0u8; MAX_COMMENT_IMAGE_BYTES + 1],
+            file_name: "big.png".into(),
+            pasted: false,
+        };
+        assert_eq!(
+            validate_comment_draft(&draft("hi", Some(big))).unwrap_err(),
+            MSG_IMAGE_TOO_LARGE
+        );
+        assert_eq!(MSG_IMAGE_TOO_LARGE, "图片超过 10MB，抖音不支持上传");
+        // 格式不支持。
+        let bad = ImageAttachment {
+            data: b"not an image".to_vec(),
+            file_name: "a.txt".into(),
+            pasted: false,
+        };
+        assert_eq!(
+            validate_comment_draft(&draft("hi", Some(bad))).unwrap_err(),
+            "不支持的图片格式或图片已损坏"
+        );
+    }
+
+    #[test]
+    fn published_comment_parsing_falls_back_and_maps_errors() {
+        let ok = published_comment_from_reply(
+            r#"{"status_code":0,"comment":{"cid":"c1","text":"返回文本"}}"#,
+            "草稿",
+        )
+        .unwrap();
+        assert_eq!(
+            ok,
+            PublishedComment {
+                id: "c1".into(),
+                text: "返回文本".into()
+            }
+        );
+
+        // 缺 comment 或 text 为空：使用草稿文本兜底。
+        let fallback = published_comment_from_reply(r#"{"status_code":0}"#, "草稿文本").unwrap();
+        assert_eq!(fallback.id, "");
+        assert_eq!(fallback.text, "草稿文本");
+        let empty_text = published_comment_from_reply(
+            r#"{"status_code":0,"comment":{"cid":"c2","text":""}}"#,
+            "草稿",
+        )
+        .unwrap();
+        assert_eq!(empty_text.text, "草稿");
+
+        // code 8 → 需登录提示；业务错误保留 status_msg；非 JSON → 未确认提示。
+        assert_eq!(
+            published_comment_from_reply(r#"{"status_code":8}"#, "x").unwrap_err(),
+            "抖音说没登录，请重新扫码登录"
+        );
+        assert_eq!(
+            published_comment_from_reply(r#"{"status_code":5,"status_msg":"评论太频繁"}"#, "x")
+                .unwrap_err(),
+            "评论太频繁"
+        );
+        assert_eq!(
+            published_comment_from_reply("<html>", "x").unwrap_err(),
+            MSG_COMMENT_UNCONFIRMED
+        );
+    }
+
+    #[test]
+    fn publish_failure_messages_and_reload_policy() {
+        // Refused 带服务端消息优先展示；无消息回退 HTTP 文案。
+        assert_eq!(
+            publish_failure_message(&WriteFailure::Refused {
+                http: 200,
+                text: "评论太频繁".into()
+            }),
+            "评论太频繁"
+        );
+        assert_eq!(
+            publish_failure_message(&WriteFailure::Refused {
+                http: 500,
+                text: "".into()
+            }),
+            "抖音拒绝了评论（HTTP 500）"
+        );
+        // Web 失败原样透出（图片上传/获取凭证错误）。
+        assert_eq!(
+            publish_failure_message(&WriteFailure::Web("图片上传失败（申请）".into())),
+            "图片上传失败（申请）"
+        );
+        assert_eq!(
+            publish_failure_message(&WriteFailure::NeedLogin),
+            "抖音说没登录，请重新扫码登录"
+        );
+        assert_eq!(
+            publish_failure_message(&WriteFailure::Unconfirmed(
+                MSG_COMMENT_UNCONFIRMED.to_string()
+            )),
+            MSG_COMMENT_UNCONFIRMED
+        );
+        assert_eq!(
+            publish_failure_message(&WriteFailure::NotSigned),
+            write_failure_message(&WriteFailure::NotSigned)
+        );
+
+        assert!(MSG_COMMENT_PUBLISH_NEED_LOGIN.contains("请先登录"));
+        assert!(MSG_COMMENT_PUBLISH_BUSY.contains("正在发布评论"));
+
+        // 仅在评论面板打开且展示同一视频时重载第一页。
+        assert!(should_reload_comments_after_publish(true, "v1", "v1"));
+        assert!(!should_reload_comments_after_publish(false, "v1", "v1"));
+        assert!(!should_reload_comments_after_publish(true, "v1", "v2"));
     }
 }

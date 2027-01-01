@@ -257,11 +257,13 @@ impl MydouyinApp {
                         self.verify_scene = None;
                     }
                 }
-                // 评论/回复/表情/评论赞/图片事件交给评论面板状态处理。
+                // 评论/回复/表情/评论赞/发布状态/图片事件交给评论面板状态处理。
                 CoreEvent::Comments { .. }
                 | CoreEvent::Replies { .. }
                 | CoreEvent::Emojis { .. }
                 | CoreEvent::CommentLikeUpdated { .. }
+                | CoreEvent::CommentPublishState { .. }
+                | CoreEvent::CommentPublished { .. }
                 | CoreEvent::Image { .. } => {
                     self.comments.handle_event(evt, ctx);
                 }

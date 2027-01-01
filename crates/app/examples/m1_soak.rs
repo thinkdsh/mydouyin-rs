@@ -306,6 +306,8 @@ fn run() -> Result<bool, String> {
                 | CoreEvent::Replies { .. }
                 | CoreEvent::Emojis { .. }
                 | CoreEvent::CommentLikeUpdated { .. }
+                | CoreEvent::CommentPublishState { .. }
+                | CoreEvent::CommentPublished { .. }
                 | CoreEvent::Image { .. }
                 | CoreEvent::PlaybackState { .. } => {}
             },

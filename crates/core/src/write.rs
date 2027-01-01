@@ -11,15 +11,23 @@
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
+use mydouyin_api::comment::{
+    comment_publish_js, comment_resend_js, parse_published_comment, COMMENT_PUBLISH_PATH,
+};
+use mydouyin_api::http::ApiError;
 use mydouyin_api::web::{
     build_resend_js, build_write_endpoint, build_write_js, parse_write_reply, passport_decision,
-    WebPage, WebPageError, WritePriority, WriteReply, WriteRequest,
+    WebPage, WebPageError, WriteKind, WritePriority, WriteReply, WriteRequest,
 };
 
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_RETRY_DELAY: Duration = Duration::from_secs(1);
 /// 写操作结果未确认（求值超时）：请求可能已经到达抖音，自动重试可能造成重复副作用。
 pub const MSG_WRITE_UNCONFIRMED: &str = "写操作未确认，请刷新后确认";
+/// 评论发布单次 JS 求值超时（JS 内最长 15s captcha 等待 + fetch，参考 Go 35s）。
+pub const COMMENT_PUBLISH_TIMEOUT: Duration = Duration::from_secs(35);
+/// 评论发布结果未确认（网络/eval 超时/空响应/非 JSON）：绝不自动重试，避免重复发帖。
+pub const MSG_COMMENT_UNCONFIRMED: &str = "评论发送未确认，请刷新评论区确认后再重试";
 
 #[derive(Debug, Clone)]
 pub struct PendingWrite {
@@ -174,6 +182,89 @@ pub fn send_write(
         }
     }
     Err(WriteFailure::RetriesExhausted(last))
+}
+
+/// 发送一次评论发布（顶层评论/回复/带图评论），**只 eval 一次，绝不自动重试**
+/// （参考 Go `PublishComment`：超时/模糊响应直接视为未确认，避免重复发帖）。
+///
+/// - 发布 JS 自带签名等待、csrf 降级头与 captcha DOM 轮询；`resend_js` 为仅 fetch 的简化版，
+///   供 Passport 验证后续接单次重发；
+/// - 登录失效（code 8）、签名未就绪（notReady）、Passport（身份验证）、验证码（verify）均
+///   立即返回对应失败，不重试；
+/// - HTTP 200 且 status_code=0 时校验发布响应：空响应/非 JSON → [`WriteFailure::Unconfirmed`]；
+///   业务错误（status_msg）→ [`WriteFailure::Refused`]（携带中文消息）；code 8 → 需登录；
+/// - 网络/eval 错误或超时、无法解析的写回复 → [`WriteFailure::Unconfirmed`]；
+/// - 其它 HTTP 非 200 或未接受 → [`WriteFailure::Refused`]。
+pub fn send_comment_publish(
+    page: &dyn WebPage,
+    gate: &WriteGate,
+    body: &str,
+) -> Result<WriteReply, WriteFailure> {
+    let _guard = gate.lock(WritePriority::Interactive);
+    page.prepare_write()
+        .map_err(|e| WriteFailure::Web(e.to_string()))?;
+    let js = comment_publish_js(body);
+    let resend_js = comment_resend_js(body);
+    let request = WriteRequest::form(
+        COMMENT_PUBLISH_PATH,
+        String::new(),
+        body.to_string(),
+        WriteKind::Comment,
+        1,
+    );
+    // 只求值一次：任何错误（含超时）都可能发生在请求已发出之后，不自动重试。
+    let raw = match page.eval_js(&js, COMMENT_PUBLISH_TIMEOUT) {
+        Ok(raw) => raw,
+        Err(_) => {
+            return Err(WriteFailure::Unconfirmed(
+                MSG_COMMENT_UNCONFIRMED.to_string(),
+            ))
+        }
+    };
+    let reply = match parse_write_reply(&raw) {
+        Ok(reply) => reply,
+        Err(_) => {
+            return Err(WriteFailure::Unconfirmed(
+                MSG_COMMENT_UNCONFIRMED.to_string(),
+            ))
+        }
+    };
+    match classify_reply(&reply, &request, &resend_js) {
+        ReplyOutcome::Success => finish_comment_publish_reply(reply),
+        ReplyOutcome::Fatal(failure) => Err(failure),
+        ReplyOutcome::Retry(_) => {
+            if reply.http == 200 {
+                // HTTP 200 但 status_code 非 0（非 8）：解析业务错误消息（参考 Go PublishedComment）。
+                finish_comment_publish_reply(reply)
+            } else {
+                Err(WriteFailure::Refused {
+                    http: reply.http,
+                    text: reply.text,
+                })
+            }
+        }
+    }
+}
+
+/// 校验评论发布响应文本：空响应/非 JSON → 未确认；code 8 → 需登录；业务错误 →
+/// 拒绝并保留服务端中文消息。
+fn finish_comment_publish_reply(reply: WriteReply) -> Result<WriteReply, WriteFailure> {
+    if reply.text.trim().is_empty() {
+        return Err(WriteFailure::Unconfirmed(
+            MSG_COMMENT_UNCONFIRMED.to_string(),
+        ));
+    }
+    match parse_published_comment(reply.text.as_bytes()) {
+        Ok(_) => Ok(reply),
+        Err(ApiError::StatusCode { code: 8, .. }) => Err(WriteFailure::NeedLogin),
+        Err(ApiError::Other(msg)) => Err(WriteFailure::Refused {
+            http: reply.http,
+            text: msg,
+        }),
+        Err(_) => Err(WriteFailure::Unconfirmed(
+            MSG_COMMENT_UNCONFIRMED.to_string(),
+        )),
+    }
 }
 
 fn truncate_chars(s: &str, max: usize) -> String {
@@ -500,6 +591,274 @@ mod tests {
             other => panic!("expected VerifyCaptcha, got {other:?}"),
         }
         assert_eq!(page.script_count(), 1);
+    }
+
+    fn publish(page: &MockPage, body: &str) -> Result<WriteReply, WriteFailure> {
+        let gate = WriteGate::new();
+        send_comment_publish(page, &gate, body)
+    }
+
+    fn publish_ok_raw() -> Result<String, WebPageError> {
+        Ok(serde_json::json!({
+            "http": 200,
+            "code": 0,
+            "text": r#"{"status_code":0,"comment":{"cid":"c9","text":"hi"}}"#,
+            "passport": "",
+            "verify": false
+        })
+        .to_string())
+    }
+
+    #[test]
+    fn comment_publish_success_evals_once_with_full_js() {
+        let page = MockPage::new(vec![publish_ok_raw(), publish_ok_raw()]);
+        let reply = publish(&page, "aweme_id=v1&text=hi").expect("publish ok");
+        assert_eq!(reply.http, 200);
+        assert_eq!(reply.code, Some(0));
+        assert_eq!(page.script_count(), 1, "publish must eval exactly once");
+        assert_eq!(page.prepares.load(Ordering::SeqCst), 1);
+        let scripts = page.scripts.lock().unwrap();
+        let js = &scripts[0];
+        for want in [
+            "/aweme/v1/web/comment/publish",
+            "x-secsdk-csrf-token",
+            "DOWNGRADE",
+            r#"credentials: "include""#,
+            "captcha_container",
+            "hasCaptcha",
+            "signingReady",
+            "mousemove",
+            "__mdPointerSeen",
+            "await new Promise",
+            "fetch(u, fetchInit)",
+        ] {
+            assert!(js.contains(want), "publish js missing {want}");
+        }
+        assert!(js.contains(r#"["aweme_id=v1&text=hi"]"#));
+    }
+
+    #[test]
+    fn comment_publish_http_500_is_refused_without_retry() {
+        let page = MockPage::new(vec![
+            Ok(r#"{"http":500,"code":null,"text":"server error"}"#.to_string()),
+            publish_ok_raw(),
+        ]);
+        match publish(&page, "aweme_id=v1&text=hi") {
+            Err(WriteFailure::Refused { http, text }) => {
+                assert_eq!(http, 500);
+                assert_eq!(text, "server error");
+            }
+            other => panic!("expected Refused, got {other:?}"),
+        }
+        assert_eq!(page.script_count(), 1);
+    }
+
+    #[test]
+    fn comment_publish_empty_or_non_json_is_unconfirmed_without_retry() {
+        // 空响应（HTTP 200 code 0 text 空）。
+        let page = MockPage::new(vec![
+            Ok(r#"{"http":200,"code":0,"text":"","passport":"","verify":false}"#.to_string()),
+            publish_ok_raw(),
+        ]);
+        match publish(&page, "aweme_id=v1&text=hi") {
+            Err(WriteFailure::Unconfirmed(msg)) => assert_eq!(msg, MSG_COMMENT_UNCONFIRMED),
+            other => panic!("expected Unconfirmed, got {other:?}"),
+        }
+        assert_eq!(page.script_count(), 1);
+
+        // 非 JSON 响应文本。
+        let page = MockPage::new(vec![
+            Ok(serde_json::json!({
+                "http": 200,
+                "code": 0,
+                "text": "<html>challenge</html>",
+                "passport": "",
+                "verify": false
+            })
+            .to_string()),
+            publish_ok_raw(),
+        ]);
+        assert!(matches!(
+            publish(&page, "aweme_id=v1&text=hi"),
+            Err(WriteFailure::Unconfirmed(msg)) if msg == MSG_COMMENT_UNCONFIRMED
+        ));
+        assert_eq!(page.script_count(), 1);
+
+        // eval 返回值本身无法解析为写回复。
+        let page = MockPage::new(vec![Ok("not json".to_string()), publish_ok_raw()]);
+        assert!(matches!(
+            publish(&page, "aweme_id=v1&text=hi"),
+            Err(WriteFailure::Unconfirmed(_))
+        ));
+        assert_eq!(page.script_count(), 1);
+    }
+
+    #[test]
+    fn comment_publish_eval_timeout_and_errors_are_unconfirmed_without_retry() {
+        let page = MockPage::new(vec![Err(WebPageError::Timeout), publish_ok_raw()]);
+        match publish(&page, "aweme_id=v1&text=hi") {
+            Err(WriteFailure::Unconfirmed(msg)) => assert_eq!(msg, MSG_COMMENT_UNCONFIRMED),
+            other => panic!("expected Unconfirmed, got {other:?}"),
+        }
+        assert_eq!(page.script_count(), 1, "timeout must not retry publish");
+
+        // 非超时 eval 错误同样不重试（请求可能已发出）。
+        let page = MockPage::new(vec![
+            Err(WebPageError::Unavailable("busy".into())),
+            publish_ok_raw(),
+        ]);
+        match publish(&page, "aweme_id=v1&text=hi") {
+            Err(WriteFailure::Unconfirmed(msg)) => assert_eq!(msg, MSG_COMMENT_UNCONFIRMED),
+            other => panic!("expected Unconfirmed, got {other:?}"),
+        }
+        assert_eq!(page.script_count(), 1);
+    }
+
+    #[test]
+    fn comment_publish_verify_captcha_returns_pending_once() {
+        let page = MockPage::new(vec![
+            Ok(r#"{"http":200,"code":null,"text":"","passport":"","verify":true}"#.to_string()),
+            publish_ok_raw(),
+        ]);
+        match publish(&page, "aweme_id=v1&text=hi") {
+            Err(WriteFailure::VerifyCaptcha { pending }) => {
+                assert_eq!(pending.request.kind, WriteKind::Comment);
+                assert_eq!(pending.request.endpoint, COMMENT_PUBLISH_PATH);
+                assert!(pending.resend_js.contains("/aweme/v1/web/comment/publish"));
+                assert!(pending.resend_js.contains("aweme_id=v1&text=hi"));
+                for banned in [
+                    "hasCaptcha",
+                    "captcha",
+                    "setTimeout",
+                    "signingReady",
+                    "notReady",
+                ] {
+                    assert!(
+                        !pending.resend_js.contains(banned),
+                        "comment resend js must not contain {banned}"
+                    );
+                }
+            }
+            other => panic!("expected VerifyCaptcha, got {other:?}"),
+        }
+        assert_eq!(page.script_count(), 1);
+        assert_eq!(page.prepares.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn comment_publish_passport_returns_pending_resend_once() {
+        let decision = r#"{"account_flow":"verify","url":"https://lf-douyin-pc-web.douyinstatic.com/obj/passport-fe/verify.js","event_params":{"verify_reason":"gateway_biz_verify","verify_scene":"/aweme/v1/web/comment/publish"},"verify_way_name_list":"mobile_sms_verify,qr_code_verify"}"#;
+        let raw = serde_json::json!({
+            "http": 200,
+            "code": null,
+            "text": "",
+            "passport": decision,
+            "verify": false
+        })
+        .to_string();
+        let page = MockPage::new(vec![Ok(raw), publish_ok_raw()]);
+        match publish(&page, "aweme_id=v1&text=hi") {
+            Err(WriteFailure::VerifyPassport {
+                scene,
+                decision: got_decision,
+                url,
+                pending,
+            }) => {
+                assert_eq!(scene, "/aweme/v1/web/comment/publish");
+                assert_eq!(got_decision, decision);
+                assert!(url.is_some());
+                assert_eq!(pending.request.kind, WriteKind::Comment);
+                assert!(pending.resend_js.contains("/aweme/v1/web/comment/publish"));
+                assert!(pending.resend_js.contains("aweme_id=v1&text=hi"));
+                assert!(!pending.resend_js.contains("hasCaptcha"));
+                assert!(!pending.resend_js.contains("setTimeout"));
+                assert!(!pending.resend_js.contains("signingReady"));
+            }
+            other => panic!("expected VerifyPassport, got {other:?}"),
+        }
+        assert_eq!(page.script_count(), 1);
+    }
+
+    #[test]
+    fn comment_publish_not_ready_code8_and_business_error_classification() {
+        // notReady → NotSigned。
+        let page = MockPage::new(vec![
+            Ok(r#"{"http":0,"text":"","notReady":true}"#.to_string()),
+            publish_ok_raw(),
+        ]);
+        assert!(matches!(
+            publish(&page, "aweme_id=v1&text=hi"),
+            Err(WriteFailure::NotSigned)
+        ));
+        assert_eq!(page.script_count(), 1);
+
+        // code 8 → NeedLogin。
+        let page = MockPage::new(vec![
+            Ok(serde_json::json!({
+                "http": 200,
+                "code": 8,
+                "text": r#"{"status_code":8,"status_msg":"用户未登录"}"#,
+                "passport": "",
+                "verify": false
+            })
+            .to_string()),
+            publish_ok_raw(),
+        ]);
+        assert!(matches!(
+            publish(&page, "aweme_id=v1&text=hi"),
+            Err(WriteFailure::NeedLogin)
+        ));
+        assert_eq!(page.script_count(), 1);
+
+        // HTTP 200 但 status_code 非 0：解析业务错误消息为 Refused。
+        let page = MockPage::new(vec![
+            Ok(serde_json::json!({
+                "http": 200,
+                "code": 5,
+                "text": r#"{"status_code":5,"status_msg":"评论太频繁"}"#,
+                "passport": "",
+                "verify": false
+            })
+            .to_string()),
+            publish_ok_raw(),
+        ]);
+        match publish(&page, "aweme_id=v1&text=hi") {
+            Err(WriteFailure::Refused { http, text }) => {
+                assert_eq!(http, 200);
+                assert_eq!(text, "评论太频繁");
+            }
+            other => panic!("expected Refused, got {other:?}"),
+        }
+        assert_eq!(page.script_count(), 1);
+
+        // 200 code 0 但响应内 status_code=8 → NeedLogin。
+        let page = MockPage::new(vec![
+            Ok(serde_json::json!({
+                "http": 200,
+                "code": 0,
+                "text": r#"{"status_code":8,"status_msg":"用户未登录"}"#,
+                "passport": "",
+                "verify": false
+            })
+            .to_string()),
+            publish_ok_raw(),
+        ]);
+        assert!(matches!(
+            publish(&page, "aweme_id=v1&text=hi"),
+            Err(WriteFailure::NeedLogin)
+        ));
+        assert_eq!(page.script_count(), 1);
+    }
+
+    #[test]
+    fn comment_publish_prepare_failure_is_web_without_eval() {
+        let mut page = MockPage::new(vec![publish_ok_raw()]);
+        page.fail_prepare = true;
+        match publish(&page, "aweme_id=v1&text=hi") {
+            Err(WriteFailure::Web(msg)) => assert!(msg.contains("prepare failed")),
+            other => panic!("expected Web failure, got {other:?}"),
+        }
+        assert_eq!(page.script_count(), 0);
     }
 
     fn reply_with_text(text: &str) -> WriteReply {

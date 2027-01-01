@@ -6,11 +6,12 @@
 //! [`DouyinClient::new`](mydouyin_api::client::DouyinClient::new) 或 [`Player`]），
 //! 结果经内部 mpsc 回传 core 线程。
 
-use std::collections::{HashMap, HashSet};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -18,7 +19,7 @@ use mydouyin_api::auth::SelfProfile;
 use mydouyin_api::client::DouyinClient;
 use mydouyin_api::feed::{parse_feed, FeedItem, FEED_PATH};
 use mydouyin_api::http::{ApiError, DEFAULT_PROFILE};
-use mydouyin_api::web::{WebPage, WriteReply, WriteRequest};
+use mydouyin_api::web::{WebPage, WebPageError, WriteReply, WriteRequest};
 use mydouyin_media::mf::VideoFrame;
 use mydouyin_media::player::{Player, PlayerCommand, PlayerEvent, PlayerMeta, PlayerOptions};
 use mydouyin_media::proxy::MediaProxy;
@@ -31,9 +32,10 @@ use crate::cookies::{self, Cookie};
 use crate::history::{resume_position_ms, HistoryEntry, HistoryStore};
 use crate::settings::Settings;
 use crate::verify::{
-    cookies_from_pairs, fetch_read_json_bytes as page_json_bytes, read_via_page,
+    cookies_from_pairs, execute_read, fetch_read_json_bytes as page_json_bytes, read_via_page,
     run_verification_cancellable, sync_web_cookies, verify_hint, verify_terminal_transition,
-    write_failure_message, VerificationRequest, VerifyKind, VerifyOutcome, ON_PAGE_WINDOW,
+    write_failure_message, ReadPurpose, VerificationRequest, VerifyKind, VerifyOutcome,
+    MSG_READ_CANCELLED, MSG_VERIFY_INCOMPLETE, ON_PAGE_WINDOW, RESEND_TIMEOUT, VERIFY_PAGE_TIMEOUT,
 };
 pub use crate::verify::{CommentDraft, ImageAttachment, InteractionSnapshot, WriteContext};
 use crate::write::{send_write, PendingWrite, WriteFailure, WriteGate, DEFAULT_RETRY_DELAY};
@@ -66,12 +68,20 @@ const MSG_CHECK_FAILED: &str = "验证 Cookie 失败，请检查网络后重试"
 const MSG_STARTUP_INVALID: &str = "登录已失效，请重新登录或导入 Cookie";
 const MSG_SESSION_HINT: &str = "登录状态可能已失效，请重新登录或导入 Cookie";
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(180);
-/// 验证后续接重发的单次 JS 求值超时。
-const RESEND_TIMEOUT: Duration = Duration::from_secs(60);
 /// 验证等待期间新写请求的固定提示。
 const MSG_VERIFY_BUSY: &str = "正在等待验证完成";
 /// 未登录时写操作的固定提示。
 const MSG_WRITE_NEED_LOGIN: &str = "请先登录后再操作";
+/// 同会话签名页正在关闭时的固定提示（阻止复用同一 WebView2 user_data_dir）。
+const MSG_PAGE_DRAINING: &str = "该账号页面正在关闭，请稍后重试";
+/// 登录/导入进行中提交写操作的固定提示。
+const MSG_WRITE_LOGIN_BUSY: &str = "正在登录或导入账号，请稍后重试";
+/// 账号切换导致过期写/验证结果被丢弃时的提示。
+const MSG_ACCOUNT_SWITCHED: &str = "账号已切换，操作已取消";
+/// 登录/读取线程等待旧签名页宿主退出（draining 清除）的上限。
+const DRAIN_WAIT_TIMEOUT: Duration = Duration::from_secs(20);
+/// 退出时等待后台关闭宿主的上限（不在 core 线程调用 page.close）。
+const SHUTDOWN_DRAIN_WAIT: Duration = Duration::from_secs(5);
 
 /// 供 UI 展示的账号视图（不含 Cookie 等敏感值）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -155,6 +165,11 @@ pub enum CoreEvent {
     VerifyState {
         active: bool,
         message: Option<String>,
+    },
+    /// 后台页面读取结果（Task 6 评论/回复/表情/弹幕读取消费；当前 UI 仅透传占位）。
+    ReadData {
+        purpose: ReadPurpose,
+        result: Result<Vec<u8>, String>,
     },
     VideoStarted {
         id: String,
@@ -619,7 +634,7 @@ enum StartupOutcome {
     Inconclusive,
 }
 
-/// 写/验证后台线程回传 core 线程的内部事件。
+/// 写/验证/读取/页面后台线程回传 core 线程的内部事件。
 enum InternalEvent {
     WriteDone {
         session: String,
@@ -633,16 +648,246 @@ enum InternalEvent {
         ctx: WriteContext,
         outcome: VerifyOutcome,
     },
+    /// 后台线程完成页面 Cookie 同步（core 据此刷新请求快照，不阻塞 core）。
+    CookieSynced {
+        session: String,
+        generation: u64,
+        changed: bool,
+    },
+    /// 后台关闭线程已把旧宿主彻底关闭（清除 draining 标记）。
+    PageClosed { session: String, token: u64 },
+    /// 读取任务需要打开可见验证窗口（无 PendingWrite；core 回 ack 确认未被占用/过期）。
+    ReadVerifyStart {
+        session: String,
+        generation: u64,
+        scene: String,
+        cancel: Arc<AtomicBool>,
+        ack: Sender<Result<(), String>>,
+    },
+    /// 读取任务的可见验证窗口已关闭（ok 表示窗口正常完成且未被取消）。
+    ReadVerifyFinished {
+        session: String,
+        generation: u64,
+        ok: bool,
+    },
+    /// 后台读取任务完成（结果写入队列并转发 `CoreEvent::ReadData`）。
+    ReadDone {
+        purpose: ReadPurpose,
+        result: Result<Vec<u8>, String>,
+    },
 }
 
-/// 进行中的可见验证上下文（同一时间最多一个）。
-struct PendingVerification {
+/// 进行中的可见验证上下文（同一时间最多一个；写验证或读取验证）。
+///
+/// `Write` 携带完整 `WriteContext`/`VerificationRequest`（含评论草稿图片等），同一时间
+/// 只会存在一个，允许枚举大小差异以避免额外装箱层级。
+#[allow(clippy::large_enum_variant)]
+enum PendingVerification {
+    Write {
+        session: String,
+        generation: u64,
+        ctx: WriteContext,
+        request: VerificationRequest,
+        /// 账号切换/退出时置位，阻止验证窗口关闭后的过期自动重发。
+        cancel: Arc<AtomicBool>,
+    },
+    /// 后台读取触发的可见验证（无 PendingWrite）。
+    Read {
+        session: String,
+        generation: u64,
+        cancel: Arc<AtomicBool>,
+    },
+}
+
+impl PendingVerification {
+    fn session(&self) -> &str {
+        match self {
+            PendingVerification::Write { session, .. }
+            | PendingVerification::Read { session, .. } => session,
+        }
+    }
+
+    fn generation(&self) -> u64 {
+        match self {
+            PendingVerification::Write { generation, .. }
+            | PendingVerification::Read { generation, .. } => *generation,
+        }
+    }
+
+    fn cancel_token(&self) -> &Arc<AtomicBool> {
+        match self {
+            PendingVerification::Write { cancel, .. }
+            | PendingVerification::Read { cancel, .. } => cancel,
+        }
+    }
+
+    fn is_read(&self) -> bool {
+        matches!(self, PendingVerification::Read { .. })
+    }
+}
+
+/// 每会话签名页宿主缓存与“正在排空关闭”会话集合。
+///
+/// 旧宿主关闭在后台线程执行（可能等待验证窗口结束/超时）；在宿主真正退出前，该会话
+/// 处于 draining 状态，拒绝创建第二个共享同一 `user_data_dir` 的宿主或登录环境。
+struct PageRegistry {
+    pages: HashMap<String, Arc<WritePageHost>>,
+    draining: HashMap<String, u64>,
+}
+
+impl PageRegistry {
+    fn new() -> Self {
+        Self {
+            pages: HashMap::new(),
+            draining: HashMap::new(),
+        }
+    }
+}
+
+/// 会话是否正在排空旧签名页宿主。
+fn session_draining(draining: &HashMap<String, u64>, session: &str) -> bool {
+    draining.contains_key(session)
+}
+
+/// 记录会话开始排空（返回用于匹配完成的 token）。
+fn mark_draining(draining: &mut HashMap<String, u64>, session: &str, token: u64) {
+    draining.insert(session.to_string(), token);
+}
+
+/// 仅当 token 匹配时清除 draining（过期关闭事件不得清除新的排空标记）。
+fn clear_draining_if_token(draining: &mut HashMap<String, u64>, session: &str, token: u64) -> bool {
+    if draining.get(session) == Some(&token) {
+        draining.remove(session);
+        true
+    } else {
+        false
+    }
+}
+
+/// 删除账号对当前会话/待验证/账号代次的影响（纯逻辑，可离线单测）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RemoveAccountEffect {
+    pub changed_current: bool,
+    pub cancel_pending: bool,
+    pub bump_generation: bool,
+}
+
+pub fn remove_account_effect(
+    current: &str,
+    removed: &str,
+    pending_session: Option<&str>,
+) -> RemoveAccountEffect {
+    let changed_current = current == removed;
+    let pending_removed = pending_session == Some(removed);
+    RemoveAccountEffect {
+        changed_current,
+        cancel_pending: changed_current || pending_removed,
+        bump_generation: changed_current,
+    }
+}
+
+/// 共享签名页缓存辅助：取已有宿主或启动新宿主；draining 中的会话直接拒绝。
+///
+/// `WritePageHost::start` 仅启动 STA 线程（廉价），WebView2 与 Cookie 写入均在该线程
+/// 内懒执行，因此不会阻塞 core 线程。
+fn ensure_page_shared(
+    registry: &Arc<Mutex<PageRegistry>>,
+    store: &AccountStore,
+    session: &str,
+) -> Result<Arc<WritePageHost>, String> {
+    let (page, created) = {
+        let mut reg = registry.lock().unwrap_or_else(|e| e.into_inner());
+        if session_draining(&reg.draining, session) {
+            return Err(MSG_PAGE_DRAINING.to_string());
+        }
+        match reg.pages.get(session) {
+            Some(page) => (page.clone(), false),
+            None => {
+                let dir = store.webview_dir(session)?;
+                let page =
+                    WritePageHost::start(dir).map_err(|e| format!("启动抖音网页失败：{e}"))?;
+                reg.pages.insert(session.to_string(), page.clone());
+                (page, true)
+            }
+        }
+    };
+    if created {
+        push_cookies_blocking(&page, store, session);
+    }
+    Ok(page)
+}
+
+/// 把存储 Cookie 写入页面（后台线程调用；best-effort，不打印任何 Cookie 值）。
+fn push_cookies_blocking(page: &WritePageHost, store: &AccountStore, session: &str) {
+    let Ok(cookies) = store.load_cookies(session) else {
+        return;
+    };
+    if cookies.is_empty() {
+        return;
+    }
+    let pairs: Vec<(String, String)> = cookies.into_iter().map(|c| (c.name, c.value)).collect();
+    if page.write_cookies(&pairs).is_err() {
+        eprintln!("cookie sync to page failed");
+    }
+}
+
+/// 后台读取任务懒获取签名页（仅在实际需要 page_get/可见验证时创建）。
+struct ReadPageCache {
+    registry: Arc<Mutex<PageRegistry>>,
+    store: AccountStore,
     session: String,
-    generation: u64,
-    ctx: WriteContext,
-    request: VerificationRequest,
-    /// 账号切换/退出时置位，阻止验证窗口关闭后的过期自动重发。
-    cancel: Arc<AtomicBool>,
+    page: RefCell<Option<Arc<WritePageHost>>>,
+}
+
+impl ReadPageCache {
+    fn new(registry: Arc<Mutex<PageRegistry>>, store: AccountStore, session: String) -> Self {
+        Self {
+            registry,
+            store,
+            session,
+            page: RefCell::new(None),
+        }
+    }
+
+    fn get(&self) -> Result<Arc<WritePageHost>, String> {
+        if let Some(page) = self.page.borrow().clone() {
+            return Ok(page);
+        }
+        let page = ensure_page_shared(&self.registry, &self.store, &self.session)?;
+        *self.page.borrow_mut() = Some(page.clone());
+        Ok(page)
+    }
+
+    fn current(&self) -> Option<Arc<WritePageHost>> {
+        self.page.borrow().clone()
+    }
+
+    /// 不创建新宿主，仅返回已缓存（本次任务或其它任务已创建）的宿主。
+    fn existing(&self) -> Option<Arc<WritePageHost>> {
+        if let Some(page) = self.current() {
+            return Some(page);
+        }
+        let reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+        reg.pages.get(&self.session).cloned()
+    }
+}
+
+/// 后台线程等待同会话旧宿主排空完成（避免同一 `user_data_dir` 并发环境）。
+fn wait_for_drain(registry: &Arc<Mutex<PageRegistry>>, session: &str, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let draining = {
+            let reg = registry.lock().unwrap_or_else(|e| e.into_inner());
+            session_draining(&reg.draining, session)
+        };
+        if !draining {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -733,12 +978,18 @@ struct CoreState {
     /// 后台写/验证线程回传通道。
     task_tx: Sender<InternalEvent>,
     task_rx: Receiver<InternalEvent>,
-    /// 每账号签名页宿主缓存（按当前账号 session 懒创建）。
-    pages: HashMap<String, Arc<WritePageHost>>,
-    /// 当前进行中的验证（一次只允许一个）。
+    /// 每账号签名页宿主缓存与 draining 集合（与后台读写线程共享）。
+    page_registry: Arc<Mutex<PageRegistry>>,
+    /// 下一个 draining token（只增不减，避免过期关闭事件误清除新标记）。
+    next_drain_token: u64,
+    /// 当前进行中的验证（一次只允许一个；写验证或读取验证）。
     pending_verify: Option<PendingVerification>,
     /// Captcha 验证通过后的页内读取窗口截止时间。
     on_page_until: Option<Instant>,
+    /// 账号代次共享镜像（供后台读取/同步线程判断账号是否已切换）。
+    generation_shared: Arc<AtomicU64>,
+    /// 已完成的后台读取结果队列（供 Task 6 消费）。
+    read_results: VecDeque<(ReadPurpose, Result<Vec<u8>, String>)>,
 }
 
 impl CoreState {
@@ -808,9 +1059,12 @@ impl CoreState {
             write_gate: Arc::new(WriteGate::new()),
             task_tx,
             task_rx,
-            pages: HashMap::new(),
+            page_registry: Arc::new(Mutex::new(PageRegistry::new())),
+            next_drain_token: 0,
             pending_verify: None,
             on_page_until: None,
+            generation_shared: Arc::new(AtomicU64::new(0)),
+            read_results: VecDeque::new(),
         }
     }
 
@@ -880,6 +1134,8 @@ impl CoreState {
     /// 账号状态发生变更（登录/导入成功、切换/删除/退出、启动校验刷新）时递增代次。
     fn bump_account_generation(&mut self) {
         self.account_generation = self.account_generation.wrapping_add(1);
+        self.generation_shared
+            .store(self.account_generation, Ordering::Relaxed);
     }
 
     /// 带 Cookie 的读取请求失败时提示重登（不改变内部登录状态）。
@@ -894,87 +1150,160 @@ impl CoreState {
 
     // --- 写操作 / 验证编排 / 页面缓存 --------------------------------------
 
-    /// 获取或懒创建指定账号的签名页宿主（创建后把存储 Cookie 写入页面）。
-    fn page_for_session(&mut self, session: &str) -> Result<Arc<WritePageHost>, String> {
-        if let Some(page) = self.pages.get(session) {
-            return Ok(page.clone());
-        }
-        let dir = self.account_store.webview_dir(session)?;
-        let page = WritePageHost::start(dir).map_err(|e| format!("启动抖音网页失败：{e}"))?;
-        self.push_cookies_to_page(&page, session);
-        self.pages.insert(session.to_string(), page.clone());
-        Ok(page)
+    fn cached_page(&self, session: &str) -> Option<Arc<WritePageHost>> {
+        let reg = self.page_registry.lock().unwrap_or_else(|e| e.into_inner());
+        reg.pages.get(session).cloned()
     }
 
-    /// 把账号存储的 Cookie 写入页面（best-effort，不打印任何 Cookie 值）。
-    fn push_cookies_to_page(&self, page: &WritePageHost, session: &str) {
-        let Ok(cookies) = self.account_store.load_cookies(session) else {
-            return;
-        };
-        if cookies.is_empty() {
-            return;
-        }
-        let pairs: Vec<(String, String)> = cookies.into_iter().map(|c| (c.name, c.value)).collect();
-        if page.write_cookies(&pairs).is_err() {
-            eprintln!("cookie sync to page failed");
+    fn session_draining(&self, session: &str) -> bool {
+        let reg = self.page_registry.lock().unwrap_or_else(|e| e.into_inner());
+        session_draining(&reg.draining, session)
+    }
+
+    /// 后台线程把存储 Cookie 推入指定会话已有页面（best-effort，不在 core 线程阻塞）。
+    fn push_cookies_to_page_async(&self, page: Arc<WritePageHost>, session: &str) {
+        let store = self.account_store.clone();
+        let session_owned = session.to_string();
+        let spawned = thread::Builder::new()
+            .name("mydouyin-cookie-push".to_string())
+            .spawn(move || {
+                push_cookies_blocking(page.as_ref(), &store, &session_owned);
+            });
+        if spawned.is_err() {
+            eprintln!("cookie push thread failed");
         }
     }
 
-    /// 若会话已有缓存的签名页，把存储 Cookie 推入页面（登录/导入/切换后调用）。
+    /// 若会话已有缓存的签名页，后台把存储 Cookie 推入页面（登录/导入/切换后调用）。
     fn sync_stored_cookies_to_page(&self, session: &str) {
-        if let Some(page) = self.pages.get(session) {
-            self.push_cookies_to_page(page, session);
+        if let Some(page) = self.cached_page(session) {
+            self.push_cookies_to_page_async(page, session);
         }
     }
 
-    /// 关闭并移除指定会话的签名页宿主。
+    /// 关闭并移除指定会话的签名页宿主（后台线程执行真正 close/等待退出）。
     ///
-    /// 若该会话的可见验证仍在进行（验证线程可能阻塞在验证窗口），仅从缓存移除并让验证
-    /// 结束后的 `Arc` 释放关闭宿主，避免阻塞 core 循环。
+    /// 旧宿主在真正退出前该会话保持 draining：期间拒绝同会话重建页面/登录/写入，
+    /// 避免同一 `user_data_dir` 出现第二个 WebView2 环境。
     fn close_page(&mut self, session: &str) {
-        let Some(page) = self.pages.remove(session) else {
-            return;
+        self.next_drain_token = self.next_drain_token.wrapping_add(1);
+        let token = self.next_drain_token;
+        let page = {
+            let mut reg = self.page_registry.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(page) = reg.pages.remove(session) else {
+                return;
+            };
+            mark_draining(&mut reg.draining, session, token);
+            page
         };
-        let verifying = self
-            .pending_verify
-            .as_ref()
-            .is_some_and(|p| p.session == session);
-        if !verifying {
-            page.close();
+        let tx = self.task_tx.clone();
+        let registry = self.page_registry.clone();
+        let session_owned = session.to_string();
+        let spawned = thread::Builder::new()
+            .name("mydouyin-page-close".to_string())
+            .spawn(move || {
+                // 可能等待可见验证窗口结束/超时（最长 180s），因此必须在后台线程执行。
+                page.close_and_join();
+                drop(page);
+                // 先直接清除共享 draining（core 退出等待时也能看到），再通知 core。
+                {
+                    let mut reg = registry.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = clear_draining_if_token(&mut reg.draining, &session_owned, token);
+                }
+                let _ = tx.send(InternalEvent::PageClosed {
+                    session: session_owned,
+                    token,
+                });
+            });
+        if spawned.is_err() {
+            // 极端资源不足：无法创建后台关闭线程，清除 draining 避免同会话永久被拒。
+            self.handle_page_closed(session, token);
         }
+    }
+
+    fn handle_page_closed(&mut self, session: &str, token: u64) {
+        let mut reg = self.page_registry.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = clear_draining_if_token(&mut reg.draining, session, token);
     }
 
     fn close_all_pages(&mut self) {
-        let sessions: Vec<String> = self.pages.keys().cloned().collect();
+        let sessions: Vec<String> = {
+            let reg = self.page_registry.lock().unwrap_or_else(|e| e.into_inner());
+            reg.pages.keys().cloned().collect()
+        };
         for session in sessions {
             self.close_page(&session);
         }
     }
 
-    /// 无条件取消进行中的验证状态（账号切换/删除/退出/登录成功时回滚并关闭 UI 验证态）。
+    /// 退出时等待后台关闭线程完成（仅等待 draining 清空，不在 core 线程调用 page 方法）。
+    fn wait_pages_drained(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let pending = {
+                let reg = self.page_registry.lock().unwrap_or_else(|e| e.into_inner());
+                !reg.draining.is_empty()
+            };
+            if !pending || Instant::now() >= deadline {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// 无条件取消进行中的验证状态（账号切换/删除当前/退出/登录成功时回滚并关闭 UI 验证态）。
     fn cancel_pending_verification(&mut self) {
+        // 当前账号变更/验证取消时页内读取窗口即刻失效。
+        self.on_page_until = None;
         let Some(pending) = self.pending_verify.take() else {
             return;
         };
-        pending.cancel.store(true, Ordering::Relaxed);
-        self.rollback_write_context(&pending.ctx);
+        pending.cancel_token().store(true, Ordering::Relaxed);
+        match pending {
+            PendingVerification::Write { ctx, .. } => self.rollback_write_context(&ctx),
+            PendingVerification::Read { .. } => {}
+        }
         let _ = self.evt_tx.send(CoreEvent::VerifyState {
             active: false,
             message: Some("验证已取消".to_string()),
         });
     }
 
-    /// 页面 → 账号存储 Cookie 同步（仅有效登录、且变化时写入）；变化时刷新请求快照。
-    fn sync_session_cookies(&mut self, session: &str) {
-        let Some(page) = self.pages.get(session).cloned() else {
+    /// 页面 → 账号存储 Cookie 同步（后台线程执行，不阻塞 core；结果经内部事件回传）。
+    fn sync_session_cookies_async(&mut self, session: &str) {
+        let Some(page) = self.cached_page(session) else {
             return;
         };
-        if let Ok(true) = sync_web_cookies(
-            page.as_ref(),
-            &self.account_store,
-            &mut self.accounts,
-            session,
-        ) {
+        let store = self.account_store.clone();
+        let mut accounts = self.accounts.clone();
+        let session_owned = session.to_string();
+        let generation = self.account_generation;
+        let gen_shared = self.generation_shared.clone();
+        let tx = self.task_tx.clone();
+        let spawned = thread::Builder::new()
+            .name("mydouyin-cookie-sync".to_string())
+            .spawn(move || {
+                // 账号已切换时只写会话文件，不刷新可能属于新当前账号的 cookies.json 镜像。
+                if gen_shared.load(Ordering::Relaxed) != generation {
+                    accounts.current.clear();
+                }
+                let changed = matches!(
+                    sync_web_cookies(page.as_ref(), &store, &mut accounts, &session_owned),
+                    Ok(true)
+                );
+                let _ = tx.send(InternalEvent::CookieSynced {
+                    session: session_owned,
+                    generation,
+                    changed,
+                });
+            });
+        if spawned.is_err() {
+            eprintln!("cookie sync thread failed");
+        }
+    }
+
+    fn handle_cookie_synced(&mut self, session: &str, generation: u64, changed: bool) {
+        if changed && session == self.accounts.current && generation == self.account_generation {
             self.refresh_cookie_snapshot();
         }
     }
@@ -988,64 +1317,275 @@ impl CoreState {
     }
 
     /// 当前是否处于页内读取窗口。
-    #[allow(dead_code)]
     fn page_read_window_open(&self, now: Instant) -> bool {
         read_via_page(self.on_page_until, now)
     }
 
-    /// 页面读取窗口内通过当前账号签名页读取 JSON 字节（供 Task 6 评论/表情读取使用）。
+    /// 取走已完成的后台读取结果（Task 6 可消费此队列；core 同时发出 `CoreEvent::ReadData`）。
     #[allow(dead_code)]
-    fn fetch_read_json_bytes(&mut self, path: &str, query: &str) -> Result<Vec<u8>, String> {
+    pub fn drain_read_results(&mut self) -> Vec<(ReadPurpose, Result<Vec<u8>, String>)> {
+        self.read_results.drain(..).collect()
+    }
+
+    fn push_read_result(&mut self, purpose: ReadPurpose, result: Result<Vec<u8>, String>) {
+        self.read_results
+            .push_back((purpose.clone(), result.clone()));
+        let _ = self.evt_tx.send(CoreEvent::ReadData { purpose, result });
+    }
+
+    /// 后台页面读取任务（Task 6 评论/回复/表情/弹幕读取入口）。
+    ///
+    /// 全流程在后台线程执行，不阻塞 core 循环：
+    /// - 未处于页内读取窗口时先走直接 HTTP（当前账号 Cookie 快照）；
+    /// - 页内读取窗口内或触发可见验证后经签名页 `page_get` 读取；
+    /// - 直接 HTTP 返回 `Verify/Empty/NotJson/Status 403` 或页内读取返回 `Verify` 时，
+    ///   发出 `VerifyRequired{Captcha}` 并后台打开可见验证窗口，完成后开启 180s 页内读取
+    ///   窗口并重试读取一次；
+    /// - 成功/验证窗口关闭后后台同步页面 Cookie 到账号存储；
+    /// - 结果经 `InternalEvent::ReadDone` 回到 core：写入 `read_results` 队列并发出
+    ///   `CoreEvent::ReadData { purpose, result }`。
+    #[allow(dead_code)]
+    pub fn start_read_task(&mut self, path: String, query: String, purpose: ReadPurpose) {
         let session = self.accounts.current.clone();
         if session.is_empty() || self.accounts.index_of(&session).is_none() {
-            return Err(MSG_WRITE_NEED_LOGIN.to_string());
+            self.push_read_result(purpose, Err(MSG_WRITE_NEED_LOGIN.to_string()));
+            return;
         }
-        if !self.page_read_window_open(Instant::now()) {
-            return Err("当前未处于页面读取窗口".to_string());
+        if self.pending_verify.is_some() {
+            self.push_read_result(purpose, Err(MSG_VERIFY_BUSY.to_string()));
+            return;
         }
-        let page = self.page_for_session(&session)?;
-        page_json_bytes(page.as_ref(), path, query).map_err(|e| e.to_string())
+        if self.login_busy {
+            self.push_read_result(purpose, Err(MSG_WRITE_LOGIN_BUSY.to_string()));
+            return;
+        }
+        if self.session_draining(&session) {
+            self.push_read_result(purpose, Err(MSG_PAGE_DRAINING.to_string()));
+            return;
+        }
+        let on_page = self.page_read_window_open(Instant::now());
+        let generation = self.account_generation;
+        let gen_shared = self.generation_shared.clone();
+        let cookie_header = self.api_cookie_snapshot.clone();
+        let config_dir = self.config_dir.clone();
+        let store = self.account_store.clone();
+        let accounts_snapshot = self.accounts.clone();
+        let registry = self.page_registry.clone();
+        let tx = self.task_tx.clone();
+        let purpose_thread = purpose.clone();
+        let spawned = thread::Builder::new()
+            .name("mydouyin-read".to_string())
+            .spawn(move || {
+                let cache = ReadPageCache::new(registry, store.clone(), session.clone());
+                let cancel = Arc::new(AtomicBool::new(false));
+                let is_cancelled = || {
+                    cancel.load(Ordering::Relaxed)
+                        || gen_shared.load(Ordering::Relaxed) != generation
+                };
+                let direct = || -> Result<Vec<u8>, ApiError> {
+                    if cancel.load(Ordering::Relaxed)
+                        || gen_shared.load(Ordering::Relaxed) != generation
+                    {
+                        return Err(ApiError::Other(MSG_READ_CANCELLED.to_string()));
+                    }
+                    let mut client = DouyinClient::new(DEFAULT_PROFILE, config_dir.clone());
+                    if let Some(header) = cookie_header.as_deref() {
+                        client.set_cookies(header.to_string());
+                    } else {
+                        client.ensure_anonymous()?;
+                    }
+                    let res = client.get_raw(&path, &query);
+                    if cancel.load(Ordering::Relaxed)
+                        || gen_shared.load(Ordering::Relaxed) != generation
+                    {
+                        return Err(ApiError::Other(MSG_READ_CANCELLED.to_string()));
+                    }
+                    res
+                };
+                let page_get = |p: &str, q: &str| -> Result<Vec<u8>, WebPageError> {
+                    if cancel.load(Ordering::Relaxed)
+                        || gen_shared.load(Ordering::Relaxed) != generation
+                    {
+                        return Err(WebPageError::Unavailable(MSG_READ_CANCELLED.to_string()));
+                    }
+                    let page = cache.get().map_err(WebPageError::Unavailable)?;
+                    if cancel.load(Ordering::Relaxed)
+                        || gen_shared.load(Ordering::Relaxed) != generation
+                    {
+                        return Err(WebPageError::Unavailable(MSG_READ_CANCELLED.to_string()));
+                    }
+                    let res = page_json_bytes(page.as_ref(), p, q);
+                    if cancel.load(Ordering::Relaxed)
+                        || gen_shared.load(Ordering::Relaxed) != generation
+                    {
+                        return Err(WebPageError::Unavailable(MSG_READ_CANCELLED.to_string()));
+                    }
+                    res
+                };
+                let on_verify_required = || -> Result<(), String> {
+                    if cancel.load(Ordering::Relaxed)
+                        || gen_shared.load(Ordering::Relaxed) != generation
+                    {
+                        return Err(MSG_READ_CANCELLED.to_string());
+                    }
+                    let (ack_tx, ack_rx) = mpsc::channel::<Result<(), String>>();
+                    tx.send(InternalEvent::ReadVerifyStart {
+                        session: session.clone(),
+                        generation,
+                        scene: path.clone(),
+                        cancel: cancel.clone(),
+                        ack: ack_tx,
+                    })
+                    .map_err(|_| MSG_VERIFY_INCOMPLETE.to_string())?;
+                    match ack_rx.recv_timeout(Duration::from_secs(2)) {
+                        Ok(reply) => reply,
+                        Err(_) => Err(MSG_VERIFY_INCOMPLETE.to_string()),
+                    }
+                };
+                let open_verify = || -> Result<(), String> {
+                    let page = match cache.get() {
+                        Ok(page) => page,
+                        Err(msg) => {
+                            let _ = tx.send(InternalEvent::ReadVerifyFinished {
+                                session: session.clone(),
+                                generation,
+                                ok: false,
+                            });
+                            return Err(msg);
+                        }
+                    };
+                    if cancel.load(Ordering::Relaxed)
+                        || gen_shared.load(Ordering::Relaxed) != generation
+                    {
+                        let _ = tx.send(InternalEvent::ReadVerifyFinished {
+                            session: session.clone(),
+                            generation,
+                            ok: false,
+                        });
+                        return Err(MSG_READ_CANCELLED.to_string());
+                    }
+                    let res = page.open_verify_page(None, VERIFY_PAGE_TIMEOUT);
+                    let cancelled = cancel.load(Ordering::Relaxed)
+                        || gen_shared.load(Ordering::Relaxed) != generation;
+                    let ok = res.is_ok() && !cancelled;
+                    let _ = tx.send(InternalEvent::ReadVerifyFinished {
+                        session: session.clone(),
+                        generation,
+                        ok,
+                    });
+                    if res.is_err() {
+                        return Err(MSG_VERIFY_INCOMPLETE.to_string());
+                    }
+                    if cancelled {
+                        return Err(MSG_READ_CANCELLED.to_string());
+                    }
+                    Ok(())
+                };
+                let sync_cookies = || {
+                    let Some(page) = cache.existing() else {
+                        return;
+                    };
+                    let mut accounts = accounts_snapshot.clone();
+                    if gen_shared.load(Ordering::Relaxed) != generation {
+                        accounts.current.clear();
+                    }
+                    let changed = matches!(
+                        sync_web_cookies(page.as_ref(), &store, &mut accounts, &session),
+                        Ok(true)
+                    );
+                    let _ = tx.send(InternalEvent::CookieSynced {
+                        session: session.clone(),
+                        generation,
+                        changed,
+                    });
+                };
+                let execution = execute_read(
+                    &path,
+                    &query,
+                    on_page,
+                    is_cancelled,
+                    direct,
+                    page_get,
+                    on_verify_required,
+                    open_verify,
+                    sync_cookies,
+                );
+                let _ = tx.send(InternalEvent::ReadDone {
+                    purpose: purpose_thread,
+                    result: execution.result,
+                });
+            });
+        if spawned.is_err() {
+            self.push_read_result(purpose, Err("读取线程启动失败，请稍后重试".to_string()));
+        }
     }
 
     /// 统一写入口（Task 5/7/8 的点赞/收藏/关注/评论/弹幕均经此提交）：
-    /// 未登录直接报错；验证进行中拒绝新写；后台线程执行 `send_write` 并把结果回传 core 线程。
+    /// 未登录/验证中/登录中/页面关闭中直接报错并回滚；页面创建、Cookie 推送、prepare 与写
+    /// 请求全部在后台线程执行，不在 core 线程阻塞；结果回传 core 线程。
     #[allow(dead_code)]
     fn submit_write(&mut self, ctx: WriteContext, request: WriteRequest) {
         if self.pending_verify.is_some() {
+            self.rollback_write_context(&ctx);
             let _ = self
                 .evt_tx
                 .send(CoreEvent::Error(MSG_VERIFY_BUSY.to_string()));
             return;
         }
+        if self.login_busy {
+            self.rollback_write_context(&ctx);
+            let _ = self
+                .evt_tx
+                .send(CoreEvent::Error(MSG_WRITE_LOGIN_BUSY.to_string()));
+            return;
+        }
         let session = self.accounts.current.clone();
         if session.is_empty() || self.accounts.index_of(&session).is_none() {
+            self.rollback_write_context(&ctx);
             let _ = self
                 .evt_tx
                 .send(CoreEvent::Error(MSG_WRITE_NEED_LOGIN.to_string()));
             return;
         }
-        let page = match self.page_for_session(&session) {
-            Ok(page) => page,
-            Err(msg) => {
-                let _ = self.evt_tx.send(CoreEvent::Error(msg));
-                return;
-            }
-        };
+        if self.session_draining(&session) {
+            self.rollback_write_context(&ctx);
+            let _ = self
+                .evt_tx
+                .send(CoreEvent::Error(MSG_PAGE_DRAINING.to_string()));
+            return;
+        }
         let gate = self.write_gate.clone();
         let tx = self.task_tx.clone();
         let generation = self.account_generation;
+        let gen_shared = self.generation_shared.clone();
+        let registry = self.page_registry.clone();
+        let store = self.account_store.clone();
+        let ctx_thread = ctx.clone();
+        let session_thread = session.clone();
         let spawned = thread::Builder::new()
             .name("mydouyin-write".to_string())
             .spawn(move || {
-                let result = send_write(page.as_ref(), &gate, &request, DEFAULT_RETRY_DELAY);
+                let stale = || gen_shared.load(Ordering::Relaxed) != generation;
+                let result = if stale() {
+                    Err(WriteFailure::Web(MSG_ACCOUNT_SWITCHED.to_string()))
+                } else {
+                    match ensure_page_shared(&registry, &store, &session_thread) {
+                        Ok(page) if !stale() => {
+                            send_write(page.as_ref(), &gate, &request, DEFAULT_RETRY_DELAY)
+                        }
+                        Ok(_) => Err(WriteFailure::Web(MSG_ACCOUNT_SWITCHED.to_string())),
+                        Err(msg) => Err(WriteFailure::Web(msg)),
+                    }
+                };
                 let _ = tx.send(InternalEvent::WriteDone {
-                    session,
+                    session: session_thread,
                     generation,
-                    ctx,
+                    ctx: ctx_thread,
                     result,
                 });
             });
         if spawned.is_err() {
+            self.rollback_write_context(&ctx);
             let _ = self.evt_tx.send(CoreEvent::Error(
                 "写操作线程启动失败，请稍后重试".to_string(),
             ));
@@ -1067,6 +1607,29 @@ impl CoreState {
                     ctx,
                     outcome,
                 }) => self.handle_verify_done(&session, generation, ctx, outcome),
+                Ok(InternalEvent::CookieSynced {
+                    session,
+                    generation,
+                    changed,
+                }) => self.handle_cookie_synced(&session, generation, changed),
+                Ok(InternalEvent::PageClosed { session, token }) => {
+                    self.handle_page_closed(&session, token)
+                }
+                Ok(InternalEvent::ReadVerifyStart {
+                    session,
+                    generation,
+                    scene,
+                    cancel,
+                    ack,
+                }) => self.handle_read_verify_start(session, generation, scene, cancel, ack),
+                Ok(InternalEvent::ReadVerifyFinished {
+                    session,
+                    generation,
+                    ok,
+                }) => self.handle_read_verify_finished(&session, generation, ok),
+                Ok(InternalEvent::ReadDone { purpose, result }) => {
+                    self.push_read_result(purpose, result)
+                }
                 Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
             }
         }
@@ -1085,13 +1648,19 @@ impl CoreState {
             &self.accounts.current,
             self.account_generation,
         ) {
+            // 过期写结果不得让 Task 5 乐观状态滞留。
+            self.rollback_write_context(&ctx);
+            // 后台线程可能在切换后为旧会话新建了缓存宿主：清理它，避免残留。
+            if session != self.accounts.current {
+                self.close_page(session);
+            }
             let _ = self
                 .evt_tx
-                .send(CoreEvent::Error("账号已切换，操作已取消".to_string()));
+                .send(CoreEvent::Error(MSG_ACCOUNT_SWITCHED.to_string()));
             return;
         }
-        // 任何写操作完成后都同步页面续期后的 Cookie。
-        self.sync_session_cookies(session);
+        // 任何写操作完成后都在后台线程同步页面续期后的 Cookie（不阻塞 core）。
+        self.sync_session_cookies_async(session);
         match result {
             Ok(reply) => self.apply_write_success(&ctx, &reply),
             Err(WriteFailure::VerifyPassport {
@@ -1147,9 +1716,9 @@ impl CoreState {
                 .send(CoreEvent::Error(MSG_VERIFY_BUSY.to_string()));
             return;
         }
-        let Some(page) = self.pages.get(session).cloned() else {
+        let Some(page) = self.cached_page(session) else {
             self.rollback_write_context(&ctx);
-            let msg = "验证未完成：请重试".to_string();
+            let msg = MSG_VERIFY_INCOMPLETE.to_string();
             let _ = self.evt_tx.send(CoreEvent::VerifyState {
                 active: false,
                 message: Some(msg.clone()),
@@ -1202,7 +1771,7 @@ impl CoreState {
             });
         match spawned {
             Ok(_) => {
-                self.pending_verify = Some(PendingVerification {
+                self.pending_verify = Some(PendingVerification::Write {
                     session: session.to_string(),
                     generation,
                     ctx,
@@ -1212,7 +1781,7 @@ impl CoreState {
             }
             Err(_) => {
                 self.rollback_write_context(&ctx);
-                let msg = "验证未完成：请重试".to_string();
+                let msg = MSG_VERIFY_INCOMPLETE.to_string();
                 let _ = self.evt_tx.send(CoreEvent::VerifyState {
                     active: false,
                     message: Some(msg.clone()),
@@ -1230,26 +1799,34 @@ impl CoreState {
         outcome: VerifyOutcome,
     ) {
         // 过期/已取消的验证结果不得误取走当前进行中的验证上下文。
-        if !self
-            .pending_verify
-            .as_ref()
-            .is_some_and(|p| p.session == session && p.generation == generation)
-        {
+        let matches_pending = self.pending_verify.as_ref().is_some_and(|p| {
+            !p.is_read() && p.session() == session && p.generation() == generation
+        });
+        if !matches_pending {
             return;
         }
         let Some(pending) = self.pending_verify.take() else {
             return;
         };
+        let PendingVerification::Write { request, .. } = pending else {
+            return;
+        };
+        let transition = verify_terminal_transition(request.kind, &outcome);
         if !write_result_applies(
             session,
             generation,
             &self.accounts.current,
             self.account_generation,
         ) {
+            // 仍要关闭 UI 验证模态，避免界面卡在验证中。
+            self.rollback_write_context(&ctx);
+            let _ = self.evt_tx.send(CoreEvent::VerifyState {
+                active: false,
+                message: Some(MSG_ACCOUNT_SWITCHED.to_string()),
+            });
             return;
         }
-        self.sync_session_cookies(session);
-        let transition = verify_terminal_transition(pending.request.kind, &outcome);
+        self.sync_session_cookies_async(session);
         if transition.on_page_until {
             self.extend_on_page_window(Instant::now());
         }
@@ -1266,6 +1843,84 @@ impl CoreState {
         }
         if let Some(err) = transition.error {
             let _ = self.evt_tx.send(CoreEvent::Error(err));
+        }
+    }
+
+    fn handle_read_verify_start(
+        &mut self,
+        session: String,
+        generation: u64,
+        scene: String,
+        cancel: Arc<AtomicBool>,
+        ack: Sender<Result<(), String>>,
+    ) {
+        if self.pending_verify.is_some() {
+            let _ = ack.send(Err(MSG_VERIFY_BUSY.to_string()));
+            return;
+        }
+        if !write_result_applies(
+            &session,
+            generation,
+            &self.accounts.current,
+            self.account_generation,
+        ) {
+            let _ = ack.send(Err(MSG_READ_CANCELLED.to_string()));
+            return;
+        }
+        if self.session_draining(&session) {
+            let _ = ack.send(Err(MSG_PAGE_DRAINING.to_string()));
+            return;
+        }
+        let hint = verify_hint(VerifyKind::Captcha, &scene);
+        self.pending_verify = Some(PendingVerification::Read {
+            session,
+            generation,
+            cancel,
+        });
+        let _ = self.evt_tx.send(CoreEvent::VerifyRequired {
+            kind: VerifyKind::Captcha,
+            scene,
+            hint: hint.clone(),
+        });
+        let _ = self.evt_tx.send(CoreEvent::VerifyState {
+            active: true,
+            message: Some(hint),
+        });
+        let _ = ack.send(Ok(()));
+    }
+
+    fn handle_read_verify_finished(&mut self, session: &str, generation: u64, ok: bool) {
+        let matches_pending = self
+            .pending_verify
+            .as_ref()
+            .is_some_and(|p| p.is_read() && p.session() == session && p.generation() == generation);
+        if !matches_pending {
+            return;
+        }
+        self.pending_verify.take();
+        if !write_result_applies(
+            session,
+            generation,
+            &self.accounts.current,
+            self.account_generation,
+        ) {
+            let _ = self.evt_tx.send(CoreEvent::VerifyState {
+                active: false,
+                message: Some("验证已取消".to_string()),
+            });
+            return;
+        }
+        if ok {
+            self.extend_on_page_window(Instant::now());
+            let _ = self.evt_tx.send(CoreEvent::VerifyState {
+                active: false,
+                message: Some("验证完成".to_string()),
+            });
+        } else {
+            let _ = self.evt_tx.send(CoreEvent::VerifyState {
+                active: false,
+                message: Some(MSG_VERIFY_INCOMPLETE.to_string()),
+            });
         }
     }
 
@@ -1290,7 +1945,7 @@ impl CoreState {
         if self
             .pending_verify
             .as_ref()
-            .is_some_and(|p| p.session == session)
+            .is_some_and(|p| p.session() == session)
         {
             self.set_login_state(false, Some("请先完成当前验证后再登录".to_string()));
             return;
@@ -1306,10 +1961,19 @@ impl CoreState {
         };
         self.set_login_state(true, Some(MSG_LOGIN_QR_BUSY.to_string()));
         let session_thread = session.clone();
+        let registry_thread = self.page_registry.clone();
         let (tx, rx) = mpsc::channel::<AccountTask>();
         let spawned = thread::Builder::new()
             .name("mydouyin-login".to_string())
             .spawn(move || {
+                // 等待旧签名页宿主真正退出（draining 清除）后再创建登录 WebView2 环境。
+                if !wait_for_drain(&registry_thread, &session_thread, DRAIN_WAIT_TIMEOUT) {
+                    let _ = tx.send(AccountTask::Login {
+                        session: session_thread,
+                        result: Err(MSG_PAGE_DRAINING.to_string()),
+                    });
+                    return;
+                }
                 let result = login_interactive(&webview_dir, LOGIN_TIMEOUT)
                     .map(|res| LoginPayload {
                         uid: res.uid,
@@ -1372,8 +2036,9 @@ impl CoreState {
         match self.account_store.switch(&mut updated, session) {
             Ok(()) => {
                 self.accounts = updated;
-                self.close_page(&previous);
+                // 先置取消/清除页内读取窗口，再后台关闭旧页面。
                 self.cancel_pending_verification();
+                self.close_page(&previous);
                 self.sync_stored_cookies_to_page(&self.accounts.current);
                 self.bump_account_generation();
                 self.sync_logged_in_profile();
@@ -1393,19 +2058,30 @@ impl CoreState {
         if self.login_busy || self.accounts.index_of(session).is_none() {
             return;
         }
-        let changed_current = self.accounts.current == session;
+        let pending_session = self
+            .pending_verify
+            .as_ref()
+            .map(|p| p.session().to_string());
+        let effect =
+            remove_account_effect(&self.accounts.current, session, pending_session.as_deref());
         let mut updated = self.accounts.clone();
         match self.account_store.remove(&mut updated, session) {
             Ok(_) => {
                 self.accounts = updated;
+                // 仅当删除的是当前账号（或待验证账号）时才取消验证/清理读取窗口；
+                // 删除其它账号不影响当前账号进行中的写/验证与代次。
+                if effect.cancel_pending {
+                    self.cancel_pending_verification();
+                }
                 self.close_page(session);
-                self.cancel_pending_verification();
                 self.sync_stored_cookies_to_page(&self.accounts.current);
-                self.bump_account_generation();
+                if effect.bump_generation {
+                    self.bump_account_generation();
+                }
                 self.sync_logged_in_profile();
                 self.refresh_cookie_snapshot();
                 self.emit_accounts();
-                if changed_current {
+                if effect.changed_current {
                     self.cmd_reload_feed();
                 }
             }
@@ -1426,8 +2102,8 @@ impl CoreState {
         match self.account_store.logout(&mut updated) {
             Ok(()) => {
                 self.accounts = updated;
-                self.close_page(&previous);
                 self.cancel_pending_verification();
+                self.close_page(&previous);
                 self.sync_stored_cookies_to_page(&self.accounts.current);
                 self.bump_account_generation();
                 self.sync_logged_in_profile();
@@ -1466,13 +2142,13 @@ impl CoreState {
         match self.account_store.upsert(&mut updated, account, cookies) {
             Ok(dropped) => {
                 self.accounts = updated;
+                self.cancel_pending_verification();
                 if previous != session {
                     self.close_page(&previous);
                 }
                 for old in &dropped {
                     self.close_page(old);
                 }
-                self.cancel_pending_verification();
                 self.sync_stored_cookies_to_page(&session);
                 self.bump_account_generation();
                 self.sync_logged_in_profile();
@@ -1652,8 +2328,8 @@ impl CoreState {
         match self.account_store.logout(&mut updated) {
             Ok(()) => {
                 self.accounts = updated;
-                self.close_page(&previous);
                 self.cancel_pending_verification();
+                self.close_page(&previous);
                 self.sync_stored_cookies_to_page(&self.accounts.current);
                 self.bump_account_generation();
                 self.sync_logged_in_profile();
@@ -2962,6 +3638,7 @@ impl CoreState {
         }
         self.drop_warm();
         self.close_all_pages();
+        self.wait_pages_drained(SHUTDOWN_DRAIN_WAIT);
         if let Err(e) = self.settings.save(&self.settings_path()) {
             eprintln!("save settings failed: {e}");
         }
@@ -3460,5 +4137,63 @@ mod tests {
         assert_eq!(cs[0].domain, ".douyin.com");
         assert_eq!(cs[0].path, "/");
         assert!(cookies::logged_in(&cs));
+    }
+    #[test]
+    fn draining_gate_blocks_recreate_until_matching_close_completes() {
+        let mut draining: HashMap<String, u64> = HashMap::new();
+        assert!(!session_draining(&draining, "s1"));
+        mark_draining(&mut draining, "s1", 7);
+        assert!(session_draining(&draining, "s1"));
+        assert!(!session_draining(&draining, "s2"));
+        // 过期关闭事件 token 不匹配：不得清除新的 draining 标记。
+        assert!(!clear_draining_if_token(&mut draining, "s1", 6));
+        assert!(session_draining(&draining, "s1"));
+        // 匹配 token 才清除。
+        assert!(clear_draining_if_token(&mut draining, "s1", 7));
+        assert!(!session_draining(&draining, "s1"));
+        // 再次排空使用新 token。
+        mark_draining(&mut draining, "s1", 8);
+        assert!(!clear_draining_if_token(&mut draining, "s1", 7));
+        assert!(session_draining(&draining, "s1"));
+        assert!(clear_draining_if_token(&mut draining, "s1", 8));
+        assert!(!session_draining(&draining, "s1"));
+    }
+
+    #[test]
+    fn remove_account_effect_only_affects_current_or_pending_session() {
+        // 删除非当前、非待验证账号：不取消验证、不递增代次、不切 feed。
+        let other = remove_account_effect("s1", "s2", Some("s1"));
+        assert_eq!(
+            other,
+            RemoveAccountEffect {
+                changed_current: false,
+                cancel_pending: false,
+                bump_generation: false,
+            }
+        );
+        // 删除当前账号：取消验证、递增代次并切 feed。
+        let current = remove_account_effect("s1", "s1", Some("s1"));
+        assert_eq!(
+            current,
+            RemoveAccountEffect {
+                changed_current: true,
+                cancel_pending: true,
+                bump_generation: true,
+            }
+        );
+        // 无待验证时删除当前账号仍需取消（清理状态）并递增代次。
+        let current_no_pending = remove_account_effect("s1", "s1", None);
+        assert!(current_no_pending.cancel_pending);
+        assert!(current_no_pending.bump_generation);
+        // 极端：待验证会话非当前但被删除：只取消、不递增代次。
+        let pending_removed = remove_account_effect("s1", "s2", Some("s2"));
+        assert_eq!(
+            pending_removed,
+            RemoveAccountEffect {
+                changed_current: false,
+                cancel_pending: true,
+                bump_generation: false,
+            }
+        );
     }
 }

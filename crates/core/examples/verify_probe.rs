@@ -113,10 +113,7 @@ fn run() -> Result<(), String> {
         .iter()
         .find(|a| a.session == current)
         .expect("current account exists");
-    println!(
-        "current: uid={} name={} session={}",
-        account.uid, account.name, account.session
-    );
+    println!("current: uid={} name={}", account.uid, account.name);
     let cookies = store.load_cookies(&current).unwrap_or_default();
     let has_login = logged_in(&cookies);
     println!(

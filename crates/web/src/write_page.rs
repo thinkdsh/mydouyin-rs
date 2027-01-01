@@ -28,6 +28,12 @@ const MAX_VERIFY_TIMEOUT: Duration = Duration::from_secs(180);
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const TICK: Duration = Duration::from_millis(20);
 const CLOSE_WAIT: Duration = Duration::from_secs(5);
+/// 请求等待宽限：命令自身超时之外给 STA 线程回复留出的余量。
+const REQUEST_GRACE: Duration = Duration::from_secs(2);
+/// Cookie 读写命令等待上限（防止排在验证窗口后无限阻塞调用方）。
+const COOKIE_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+/// prepare 命令等待上限：需创建/重建隐藏宿主并等待签名页就绪。
+const PREPARE_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// 签名页完整就绪条件（与参考实现 `waitForSigningJS` 一致）：页面完成、bdms/DTraitSDK
 /// 存在且 ucSecureConsumerSDK 就绪（存在时），并稳定 500ms。
@@ -170,30 +176,61 @@ impl WritePageHost {
 
     fn request<T>(
         &self,
+        wait: Duration,
         build: impl FnOnce(Sender<Result<T, WebPageError>>) -> Cmd,
     ) -> Result<T, WebPageError> {
         let (reply, rx) = mpsc::channel();
         self.send(build(reply))?;
-        rx.recv().map_err(|_| WebPageError::Closed)?
+        match rx.recv_timeout(wait) {
+            Ok(res) => res,
+            Err(RecvTimeoutError::Timeout) => Err(WebPageError::Timeout),
+            Err(RecvTimeoutError::Disconnected) => Err(WebPageError::Closed),
+        }
     }
 
     /// 发送 Close 并等待 STA 线程清理退出（有界等待，超时则分离线程，不阻塞调用方）。
     pub fn close(&self) {
+        self.close_with_wait(Some(CLOSE_WAIT));
+    }
+
+    /// 发送 Close 并阻塞等待 STA 线程真正退出（仅供后台线程调用）。
+    ///
+    /// 若 STA 线程正在运行可见验证窗口（最长 180s），此调用会等待其结束/超时后再退出，
+    /// 保证同一 `user_data_dir` 不会在旧宿主仍存活时被重新创建。
+    pub fn close_and_join(&self) {
+        self.close_with_wait(None);
+    }
+
+    fn close_with_wait(&self, wait: Option<Duration>) {
         let tx = self.cmd_tx.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(tx) = tx {
             let (reply, rx) = mpsc::channel();
             if tx.send(Cmd::Close { reply }).is_ok() {
-                let _ = rx.recv_timeout(CLOSE_WAIT);
+                match wait {
+                    Some(limit) => {
+                        let _ = rx.recv_timeout(limit);
+                    }
+                    None => {
+                        let _ = rx.recv();
+                    }
+                }
             }
         }
         let handle = self.join.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(handle) = handle {
-            let deadline = Instant::now() + CLOSE_WAIT;
-            while !handle.is_finished() && Instant::now() < deadline {
-                thread::sleep(Duration::from_millis(10));
-            }
-            if handle.is_finished() {
-                let _ = handle.join();
+            match wait {
+                Some(limit) => {
+                    let deadline = Instant::now() + limit;
+                    while !handle.is_finished() && Instant::now() < deadline {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    if handle.is_finished() {
+                        let _ = handle.join();
+                    }
+                }
+                None => {
+                    let _ = handle.join();
+                }
             }
         }
     }
@@ -205,9 +242,36 @@ impl Drop for WritePageHost {
     }
 }
 
+/// eval 命令等待上限：JS 自身超时 + 宽限。
+fn eval_wait(timeout: Duration) -> Duration {
+    timeout.saturating_add(REQUEST_GRACE)
+}
+
+/// prepare 命令等待上限（需重建隐藏宿主并等待签名页）。
+fn prepare_wait() -> Duration {
+    PREPARE_REQUEST_TIMEOUT
+}
+
+/// page_get 命令等待上限：读取超时 + 可能的重建宿主预算（`ensure_ready` 最长约 10s）。
+fn page_get_wait(timeout: Duration) -> Duration {
+    timeout.saturating_add(PREPARE_REQUEST_TIMEOUT)
+}
+
+/// open_verify 命令等待上限：窗口超时（上限 180s）+ 宽限。
+fn open_verify_wait(timeout: Duration) -> Duration {
+    timeout
+        .min(MAX_VERIFY_TIMEOUT)
+        .saturating_add(REQUEST_GRACE)
+}
+
+/// Cookie 读写命令等待上限。
+fn cookie_wait() -> Duration {
+    COOKIE_REQUEST_TIMEOUT
+}
+
 impl WebPage for WritePageHost {
     fn eval_js(&self, js: &str, timeout: Duration) -> Result<String, WebPageError> {
-        self.request(|reply| Cmd::Eval {
+        self.request(eval_wait(timeout), |reply| Cmd::Eval {
             js: js.to_string(),
             timeout,
             reply,
@@ -215,11 +279,11 @@ impl WebPage for WritePageHost {
     }
 
     fn prepare_write(&self) -> Result<(), WebPageError> {
-        self.request(|reply| Cmd::Prepare { reply })
+        self.request(prepare_wait(), |reply| Cmd::Prepare { reply })
     }
 
     fn page_get(&self, path_and_query: &str, timeout: Duration) -> Result<Vec<u8>, WebPageError> {
-        self.request(|reply| Cmd::PageGet {
+        self.request(page_get_wait(timeout), |reply| Cmd::PageGet {
             path_and_query: path_and_query.to_string(),
             timeout,
             reply,
@@ -228,7 +292,7 @@ impl WebPage for WritePageHost {
 
     fn open_verify_page(&self, url: Option<&str>, timeout: Duration) -> Result<(), WebPageError> {
         let url = url.map(str::to_string);
-        self.request(|reply| Cmd::OpenVerify {
+        self.request(open_verify_wait(timeout), |reply| Cmd::OpenVerify {
             url,
             timeout,
             reply,
@@ -236,12 +300,12 @@ impl WebPage for WritePageHost {
     }
 
     fn cookies(&self) -> Result<Vec<(String, String)>, WebPageError> {
-        self.request(|reply| Cmd::Cookies { reply })
+        self.request(cookie_wait(), |reply| Cmd::Cookies { reply })
     }
 
     fn write_cookies(&self, cookies: &[(String, String)]) -> Result<(), WebPageError> {
         let cookies = cookies.to_vec();
-        self.request(|reply| Cmd::WriteCookies { cookies, reply })
+        self.request(cookie_wait(), |reply| Cmd::WriteCookies { cookies, reply })
     }
 
     fn close(&self) {
@@ -518,6 +582,9 @@ impl HostState {
     /// 在同一 STA 线程上创建可见验证窗口（共享 `user_data_dir` 环境），直到窗口关闭
     /// 或超时（最长 180s）后销毁；已存在的隐藏签名页宿主保持不变。
     fn open_verify(&mut self, url: Option<&str>, timeout: Duration) -> Result<(), WebPageError> {
+        // 总超时从进入函数开始计时（含窗口/WebView2 创建与导航），与 wrapper 的等待上限一致。
+        let timeout = timeout.min(MAX_VERIFY_TIMEOUT);
+        let deadline = Instant::now() + timeout;
         controller::set_dpi_awareness();
         let hwnd = controller::create_window("mydouyin-rs 验证", 800, 900)
             .map_err(|e| WebPageError::Unavailable(format!("创建验证窗口失败：{e}")))?;
@@ -538,8 +605,6 @@ impl HostState {
             return Err(WebPageError::Js(e.to_string()));
         }
 
-        let timeout = timeout.min(MAX_VERIFY_TIMEOUT);
-        let deadline = Instant::now() + timeout;
         loop {
             let _ = controller::pump_messages();
             if controller::window_closed_handle(hwnd) {
@@ -711,6 +776,28 @@ mod tests {
         assert!(js.contains("10000"));
         assert!(js.contains("credentials: \"include\""));
         assert!(!js.contains("__URL__"));
+    }
+
+    #[test]
+    fn command_wait_budgets_are_bounded() {
+        assert_eq!(eval_wait(Duration::from_secs(30)), Duration::from_secs(32));
+        assert_eq!(eval_wait(Duration::from_secs(60)), Duration::from_secs(62));
+        assert_eq!(cookie_wait(), Duration::from_secs(5));
+        assert!(cookie_wait() < Duration::from_secs(10));
+        assert_eq!(prepare_wait(), Duration::from_secs(15));
+        // page_get 的等待上限包含读取超时与重建宿主预算，仍然远小于验证窗口 180s。
+        let pg = page_get_wait(Duration::from_secs(20));
+        assert!(pg >= Duration::from_secs(22));
+        assert!(pg < Duration::from_secs(60));
+        // open_verify 超出上限时按 180s 截断 + 宽限。
+        assert_eq!(
+            open_verify_wait(Duration::from_secs(300)),
+            Duration::from_secs(182)
+        );
+        assert_eq!(
+            open_verify_wait(Duration::from_secs(30)),
+            Duration::from_secs(32)
+        );
     }
 
     #[test]

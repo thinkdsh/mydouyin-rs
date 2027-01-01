@@ -246,6 +246,8 @@ impl MydouyinApp {
                         self.verify_scene = None;
                     }
                 }
+                // Task 6 消费后台读取结果；当前 UI 暂无页面读取展示，忽略。
+                CoreEvent::ReadData { .. } => {}
                 CoreEvent::Error(msg) => self.error_banner = Some(msg),
             }
         }

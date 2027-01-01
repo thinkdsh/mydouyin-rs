@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use mydouyin_api::comment::PublishMention;
+use mydouyin_api::http::ApiError;
 use mydouyin_api::web::{
     parse_write_reply, WebPage, WebPageError, WriteKind, WritePriority, WriteReply,
 };
@@ -34,6 +35,10 @@ pub const VERIFY_PAGE_TIMEOUT: Duration = Duration::from_secs(180);
 pub const RESEND_TIMEOUT: Duration = Duration::from_secs(60);
 /// 页内读取单次超时。
 pub const READ_TIMEOUT: Duration = Duration::from_secs(20);
+/// 读取任务被账号切换/取消时的固定错误文案（与写任务过期提示一致）。
+pub const MSG_READ_CANCELLED: &str = "账号已切换，操作已取消";
+/// 验证窗口失败时的固定提示。
+pub const MSG_VERIFY_INCOMPLETE: &str = "验证未完成：请重试";
 
 /// 验证类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -397,6 +402,196 @@ pub fn run_verification_cancellable(
         ReplyOutcome::Fatal(failure) => VerifyOutcome::Resent(Err(failure)),
         // 验证后续接只发一次，不再自动重试。
         ReplyOutcome::Retry(msg) => VerifyOutcome::Resent(Err(WriteFailure::RetriesExhausted(msg))),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 页内读取任务编排（Task 6 消费）
+// ---------------------------------------------------------------------------
+
+/// 后台读取目的（Task 6 评论/回复/表情/弹幕读取用来关联结果）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReadPurpose {
+    Comments {
+        video_id: String,
+        cursor: i64,
+        insert_id: String,
+    },
+    Replies {
+        video_id: String,
+        comment_id: String,
+        cursor: i64,
+        insert_id: String,
+    },
+    Emojis,
+    Danmaku {
+        video_id: String,
+        from_ms: i64,
+        to_ms: i64,
+    },
+    Other(String),
+}
+
+/// 一次后台读取的最终结果。
+#[derive(Debug)]
+pub struct ReadExecution {
+    /// 成功返回响应字节，失败返回中文错误摘要。
+    pub result: Result<Vec<u8>, String>,
+    /// 本次读取是否触发并完成了可见验证（成功后应开启/延长页内读取窗口）。
+    pub verified: bool,
+}
+
+/// 直接 HTTP 读取错误是否应触发可见验证后重试：
+/// `Verify` / `Empty` / `NotJson` / `Status 403`。
+pub fn read_needs_verify(error: &ApiError) -> bool {
+    matches!(
+        error,
+        ApiError::Verify { .. }
+            | ApiError::Empty { .. }
+            | ApiError::NotJson { .. }
+            | ApiError::Status { status: 403, .. }
+    )
+}
+
+fn cancelled_read() -> ReadExecution {
+    ReadExecution {
+        result: Err(MSG_READ_CANCELLED.to_string()),
+        verified: false,
+    }
+}
+
+fn verify_and_retry_read<G, H, V, S>(
+    path: &str,
+    query: &str,
+    cancelled: &mut impl FnMut() -> bool,
+    page_get: &mut G,
+    on_verify_required: &mut H,
+    open_verify: &mut V,
+    sync_cookies: &mut S,
+) -> ReadExecution
+where
+    G: FnMut(&str, &str) -> Result<Vec<u8>, WebPageError>,
+    H: FnMut() -> Result<(), String>,
+    V: FnMut() -> Result<(), String>,
+    S: FnMut(),
+{
+    if cancelled() {
+        return cancelled_read();
+    }
+    if let Err(msg) = on_verify_required() {
+        return ReadExecution {
+            result: Err(msg),
+            verified: false,
+        };
+    }
+    if cancelled() {
+        return cancelled_read();
+    }
+    if let Err(msg) = open_verify() {
+        return ReadExecution {
+            result: Err(msg),
+            verified: false,
+        };
+    }
+    if cancelled() {
+        return cancelled_read();
+    }
+    // 验证窗口关闭后先同步续期 Cookie，再通过签名页重试读取一次（不循环）。
+    sync_cookies();
+    match page_get(path, query) {
+        Ok(bytes) if !cancelled() => {
+            // 读取成功后再次同步（读取本身也可能续期 Cookie）。
+            sync_cookies();
+            ReadExecution {
+                result: Ok(bytes),
+                verified: true,
+            }
+        }
+        Ok(_) => cancelled_read(),
+        Err(e) => ReadExecution {
+            result: Err(e.to_string()),
+            verified: true,
+        },
+    }
+}
+
+/// 后台读取编排（纯逻辑，可在无 WebView2/网络时用闭包 mock 单测）：
+///
+/// - `on_page=true`（页内读取窗口内）：直接走 `page_get`；`Verify` 时打开可见验证窗口，
+///   完成后延长窗口并重试一次；
+/// - `on_page=false`：先走直接 HTTP；遇到 `Verify/Empty/NotJson/Status 403` 打开可见验证
+///   窗口，完成后重试一次 `page_get`；其它错误直接返回；
+/// - 成功后调用 `sync_cookies` 同步页面续期 Cookie（后台线程执行，不在 core 线程）。
+#[allow(clippy::too_many_arguments)]
+pub fn execute_read<C, D, G, H, V, S>(
+    path: &str,
+    query: &str,
+    on_page: bool,
+    mut cancelled: C,
+    mut direct: D,
+    mut page_get: G,
+    mut on_verify_required: H,
+    mut open_verify: V,
+    mut sync_cookies: S,
+) -> ReadExecution
+where
+    C: FnMut() -> bool,
+    D: FnMut() -> Result<Vec<u8>, ApiError>,
+    G: FnMut(&str, &str) -> Result<Vec<u8>, WebPageError>,
+    H: FnMut() -> Result<(), String>,
+    V: FnMut() -> Result<(), String>,
+    S: FnMut(),
+{
+    if cancelled() {
+        return cancelled_read();
+    }
+    if on_page {
+        return match page_get(path, query) {
+            Ok(bytes) if !cancelled() => {
+                sync_cookies();
+                ReadExecution {
+                    result: Ok(bytes),
+                    verified: false,
+                }
+            }
+            Ok(_) => cancelled_read(),
+            Err(WebPageError::Verify) => verify_and_retry_read(
+                path,
+                query,
+                &mut cancelled,
+                &mut page_get,
+                &mut on_verify_required,
+                &mut open_verify,
+                &mut sync_cookies,
+            ),
+            Err(e) => ReadExecution {
+                result: Err(e.to_string()),
+                verified: false,
+            },
+        };
+    }
+    match direct() {
+        Ok(bytes) if !cancelled() => {
+            sync_cookies();
+            ReadExecution {
+                result: Ok(bytes),
+                verified: false,
+            }
+        }
+        Ok(_) => cancelled_read(),
+        Err(err) if read_needs_verify(&err) => verify_and_retry_read(
+            path,
+            query,
+            &mut cancelled,
+            &mut page_get,
+            &mut on_verify_required,
+            &mut open_verify,
+            &mut sync_cookies,
+        ),
+        Err(err) => ReadExecution {
+            result: Err(err.to_string()),
+            verified: false,
+        },
     }
 }
 
@@ -1156,5 +1351,257 @@ mod tests {
             write_failure_message(&WriteFailure::Web("等待抖音网页超时".into()))
                 .contains("等待抖音网页超时")
         );
+    }
+    // --- 后台读取编排（纯闭包 mock） ---
+
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    struct ReadMocks {
+        direct: RefCell<VecDeque<Result<Vec<u8>, ApiError>>>,
+        page_get: RefCell<VecDeque<Result<Vec<u8>, WebPageError>>>,
+        direct_calls: Cell<usize>,
+        page_get_calls: Cell<usize>,
+        page_get_targets: RefCell<Vec<String>>,
+        verify_required: Cell<usize>,
+        open_verify: RefCell<VecDeque<Result<(), String>>>,
+        open_calls: Cell<usize>,
+        sync_calls: Cell<usize>,
+        cancelled: Cell<bool>,
+    }
+
+    impl ReadMocks {
+        fn new() -> Rc<Self> {
+            Rc::new(Self {
+                direct: RefCell::new(VecDeque::new()),
+                page_get: RefCell::new(VecDeque::new()),
+                direct_calls: Cell::new(0),
+                page_get_calls: Cell::new(0),
+                page_get_targets: RefCell::new(Vec::new()),
+                verify_required: Cell::new(0),
+                open_verify: RefCell::new(VecDeque::new()),
+                open_calls: Cell::new(0),
+                sync_calls: Cell::new(0),
+                cancelled: Cell::new(false),
+            })
+        }
+
+        fn run(self: &Rc<Self>, path: &str, query: &str, on_page: bool) -> ReadExecution {
+            let direct_m = Rc::clone(self);
+            let page_m = Rc::clone(self);
+            let req_m = Rc::clone(self);
+            let open_m = Rc::clone(self);
+            let sync_m = Rc::clone(self);
+            let cancel_m = Rc::clone(self);
+            execute_read(
+                path,
+                query,
+                on_page,
+                move || cancel_m.cancelled.get(),
+                move || {
+                    direct_m.direct_calls.set(direct_m.direct_calls.get() + 1);
+                    direct_m
+                        .direct
+                        .borrow_mut()
+                        .pop_front()
+                        .unwrap_or_else(|| Err(ApiError::Other("no direct reply".into())))
+                },
+                move |p, q| {
+                    page_m.page_get_calls.set(page_m.page_get_calls.get() + 1);
+                    page_m
+                        .page_get_targets
+                        .borrow_mut()
+                        .push(format!("{p}?{q}"));
+                    page_m
+                        .page_get
+                        .borrow_mut()
+                        .pop_front()
+                        .unwrap_or(Err(WebPageError::Verify))
+                },
+                move || {
+                    req_m.verify_required.set(req_m.verify_required.get() + 1);
+                    Ok(())
+                },
+                move || {
+                    open_m.open_calls.set(open_m.open_calls.get() + 1);
+                    open_m
+                        .open_verify
+                        .borrow_mut()
+                        .pop_front()
+                        .unwrap_or(Ok(()))
+                },
+                move || sync_m.sync_calls.set(sync_m.sync_calls.get() + 1),
+            )
+        }
+    }
+
+    #[test]
+    fn read_direct_success_syncs_cookies_without_page_access() {
+        let m = ReadMocks::new();
+        m.direct
+            .borrow_mut()
+            .push_back(Ok(b"{\"comments\":[]}".to_vec()));
+        let exec = m.run("/aweme/v1/web/comment/list/", "aweme_id=1", false);
+        assert_eq!(exec.result.unwrap(), b"{\"comments\":[]}");
+        assert!(!exec.verified);
+        assert_eq!(m.direct_calls.get(), 1);
+        assert_eq!(m.page_get_calls.get(), 0);
+        assert_eq!(m.open_calls.get(), 0);
+        assert_eq!(m.verify_required.get(), 0);
+        assert_eq!(m.sync_calls.get(), 1);
+    }
+
+    #[test]
+    fn read_on_page_window_uses_page_get_and_skips_direct_http() {
+        let m = ReadMocks::new();
+        m.page_get
+            .borrow_mut()
+            .push_back(Ok(b"{\"ok\":1}".to_vec()));
+        let exec = m.run("/aweme/v1/web/comment/list/", "aweme_id=1", true);
+        assert_eq!(exec.result.unwrap(), b"{\"ok\":1}");
+        assert!(!exec.verified);
+        assert_eq!(m.direct_calls.get(), 0);
+        assert_eq!(m.page_get_calls.get(), 1);
+        assert_eq!(
+            m.page_get_targets.borrow().as_slice(),
+            &["/aweme/v1/web/comment/list/?aweme_id=1".to_string()]
+        );
+        assert_eq!(m.sync_calls.get(), 1);
+    }
+
+    #[test]
+    fn read_direct_verify_opens_window_then_retries_page_get_once() {
+        for err in [
+            ApiError::Verify { path: "/x".into() },
+            ApiError::Empty { path: "/x".into() },
+            ApiError::NotJson { path: "/x".into() },
+            ApiError::Status {
+                path: "/x".into(),
+                status: 403,
+            },
+        ] {
+            let m = ReadMocks::new();
+            m.direct.borrow_mut().push_back(Err(err));
+            m.page_get
+                .borrow_mut()
+                .push_back(Ok(b"{\"ok\":2}".to_vec()));
+            let exec = m.run("/aweme/v1/web/comment/list/", "aweme_id=1", false);
+            assert_eq!(exec.result.unwrap(), b"{\"ok\":2}");
+            assert!(
+                exec.verified,
+                "direct verify error must complete verification"
+            );
+            assert_eq!(m.direct_calls.get(), 1);
+            assert_eq!(m.verify_required.get(), 1);
+            assert_eq!(m.open_calls.get(), 1);
+            assert_eq!(m.page_get_calls.get(), 1);
+            assert_eq!(
+                m.sync_calls.get(),
+                2,
+                "sync after verify close and on success"
+            );
+        }
+    }
+
+    #[test]
+    fn read_non_verify_direct_error_returns_error_without_window() {
+        let m = ReadMocks::new();
+        m.direct.borrow_mut().push_back(Err(ApiError::Status {
+            path: "/x".into(),
+            status: 500,
+        }));
+        let exec = m.run("/aweme/v1/web/comment/list/", "aweme_id=1", false);
+        assert!(exec.result.is_err());
+        assert!(!exec.verified);
+        assert_eq!(m.direct_calls.get(), 1);
+        assert_eq!(m.open_calls.get(), 0);
+        assert_eq!(m.page_get_calls.get(), 0);
+        assert_eq!(m.sync_calls.get(), 0);
+    }
+
+    #[test]
+    fn read_page_window_verify_opens_window_and_retries_once() {
+        let m = ReadMocks::new();
+        m.page_get.borrow_mut().push_back(Err(WebPageError::Verify));
+        m.page_get
+            .borrow_mut()
+            .push_back(Ok(b"{\"ok\":3}".to_vec()));
+        let exec = m.run("/aweme/v1/web/comment/list/", "aweme_id=1", true);
+        assert_eq!(exec.result.unwrap(), b"{\"ok\":3}");
+        assert!(exec.verified);
+        assert_eq!(m.direct_calls.get(), 0);
+        assert_eq!(m.verify_required.get(), 1);
+        assert_eq!(m.open_calls.get(), 1);
+        assert_eq!(m.page_get_calls.get(), 2, "initial + one retry only");
+        assert_eq!(m.sync_calls.get(), 2);
+    }
+
+    #[test]
+    fn read_verify_retry_failure_returns_error_without_second_retry() {
+        let m = ReadMocks::new();
+        m.direct
+            .borrow_mut()
+            .push_back(Err(ApiError::Verify { path: "/x".into() }));
+        m.page_get.borrow_mut().push_back(Err(WebPageError::Verify));
+        let exec = m.run("/aweme/v1/web/comment/list/", "aweme_id=1", false);
+        assert!(exec.result.is_err());
+        assert!(exec.verified);
+        assert_eq!(m.verify_required.get(), 1);
+        assert_eq!(m.open_calls.get(), 1);
+        assert_eq!(m.page_get_calls.get(), 1, "retry once, no cascade");
+        assert_eq!(m.sync_calls.get(), 1, "verify close still syncs cookies");
+    }
+
+    #[test]
+    fn read_open_verify_failure_returns_error_without_retry() {
+        let m = ReadMocks::new();
+        m.direct
+            .borrow_mut()
+            .push_back(Err(ApiError::Verify { path: "/x".into() }));
+        m.open_verify
+            .borrow_mut()
+            .push_back(Err(MSG_VERIFY_INCOMPLETE.to_string()));
+        let exec = m.run("/aweme/v1/web/comment/list/", "aweme_id=1", false);
+        assert_eq!(exec.result.unwrap_err(), MSG_VERIFY_INCOMPLETE);
+        assert!(!exec.verified);
+        assert_eq!(m.open_calls.get(), 1);
+        assert_eq!(m.page_get_calls.get(), 0);
+        assert_eq!(m.sync_calls.get(), 0);
+    }
+
+    #[test]
+    fn read_verify_required_rejection_aborts_before_opening_window() {
+        // on_verify_required 由 mock run 固定返回 Ok；单独构造拒绝路径。
+        let cancel = Cell::new(false);
+        let opened = Cell::new(0);
+        let exec = execute_read(
+            "/x",
+            "q=1",
+            false,
+            || cancel.get(),
+            || Err(ApiError::Verify { path: "/x".into() }),
+            |_, _| Ok(b"unused".to_vec()),
+            || Err("账号已切换，操作已取消".to_string()),
+            || {
+                opened.set(opened.get() + 1);
+                Ok(())
+            },
+            || {},
+        );
+        assert_eq!(exec.result.unwrap_err(), "账号已切换，操作已取消");
+        assert!(!exec.verified);
+        assert_eq!(opened.get(), 0);
+    }
+
+    #[test]
+    fn read_cancelled_task_returns_switch_error_without_io() {
+        let m = ReadMocks::new();
+        m.cancelled.set(true);
+        let exec = m.run("/aweme/v1/web/comment/list/", "aweme_id=1", false);
+        assert_eq!(exec.result.unwrap_err(), MSG_READ_CANCELLED);
+        assert!(!exec.verified);
+        assert_eq!(m.direct_calls.get(), 0);
+        assert_eq!(m.page_get_calls.get(), 0);
+        assert_eq!(m.sync_calls.get(), 0);
     }
 }

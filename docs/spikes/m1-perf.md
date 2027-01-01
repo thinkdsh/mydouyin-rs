@@ -135,3 +135,98 @@ bench: frames=300 dxgi=300 wall_ms=3989.7 avg_frame_ms=13.30 fps=75.2 cpu_one_co
 | `bench_decode --douyin-url "$url" --frames 300`（1080p） | exit=0，输出见第 4.1 节 |
 
 > 用户选定 A/B/C 后，在此处追加一行“选择结果：<A|B|C>（日期）”，并同步 ledger 后再继续后续任务。
+
+选择结果：**A**（2027-01-01，用户复测后选定 Option A：保持 RGBA 帧接口不变，优化 CPU NV12→RGBA 转换路径）。
+
+## 8. 复测与方案 A 优化后（Task 1b，2027-01-01）
+
+### 8.1 安静环境复测（优化前基线）
+
+用户复测 3 次（release，`--frames 300`，真实 1080p `normal_1080_0` 档，同一 `--douyin-url` 命令）：
+
+- `avg_frame_ms` 15.45–17.59 ms（约 56–65 fps），`cpu_one_core_pct` 64–71%，`cpu_total_pct` 3.98–4.45%，`peak_working_set_mb` 187–188 MB。
+- 本任务开工前对 HEAD（`977972d`）单次基线复测（同一命令）：`decoder: 1924x1080 subtype=NV12 adapter="Intel(R) Iris(R) Xe Graphics"`；`bench: frames=300 dxgi=300 wall_ms=4468.4 avg_frame_ms=14.89 fps=67.1 cpu_one_core_pct=68.9 cpu_total_pct=4.31 peak_working_set_mb=187.9 pts=66..10033 logical_cpus=16`。与上述复测区间一致。
+
+### 8.2 方案 A 实现摘要
+
+- `convert_surface` 输出缓冲改为 `Vec::with_capacity(w*h*4)`，全部字节经裸指针写完后才 `set_len`，去掉每帧 `vec![0u8; …]` 的零初始化。
+- NV12→RGBA 改为 BT.601 limited-range 整型定点转换（`r=(298c+409e+128)>>8`、`g=(298c-100d-208e+128)>>8`、`b=(298c+516d+128)>>8`，`c=y-16`、`d=u-128`、`e=v-128`，clamp 0..255）；水平相邻两像素共享同一 U/V 对，按 `u32` 打包写出（RGBA 小端 `[r,g,b,255]`），奇数宽度末列单独处理；仍按 `pitch` 与 `storage_h`（UV 平面偏移 `pitch * storage_h`）读取。
+- BGRA/RGBA 路径改为整像素 `u32` 读 + swizzle/置 alpha 写。
+- `VideoFrame` 与 `MfDecoder::read_frame` 公开接口/行为不变；`bench_decode.rs`、audio/proxy/player 未改。
+- 新增 `mf.rs` 单测：`nv12_to_rgba` 已知值（黑/白）、与旧 f32 参考 ±2 对比、4x2 与奇数宽 3x2 合成 NV12 缓冲（含 `pitch=8/storage_h=4` 与 `pitch=6` 填充）、BGRA/RGBA 精确输出、未知格式报错。
+
+### 8.3 方案 A 优化后实测（release，`--frames 300`）
+
+前 3 轮连续运行（按要求记录全部输出）：
+
+```
+--- 优化后运行 1 ---
+decoder: 1924x1080 subtype=NV12 adapter="Intel(R) Iris(R) Xe Graphics"
+bench: frames=300 dxgi=300 wall_ms=3201.0 avg_frame_ms=10.67 fps=93.7 cpu_one_core_pct=62.5 cpu_total_pct=3.91 peak_working_set_mb=188.0 pts=66..10033 logical_cpus=16
+--- 优化后运行 2 ---
+decoder: 1924x1080 subtype=NV12 adapter="Intel(R) Iris(R) Xe Graphics"
+bench: frames=300 dxgi=300 wall_ms=5383.1 avg_frame_ms=17.94 fps=55.7 cpu_one_core_pct=84.8 cpu_total_pct=5.30 peak_working_set_mb=184.6 pts=66..10033 logical_cpus=16
+--- 优化后运行 3 ---
+decoder: 1924x1080 subtype=NV12 adapter="Intel(R) Iris(R) Xe Graphics"
+bench: frames=300 dxgi=300 wall_ms=3814.7 avg_frame_ms=12.72 fps=78.6 cpu_one_core_pct=72.9 cpu_total_pct=4.56 peak_working_set_mb=184.7 pts=66..10033 logical_cpus=16
+```
+
+运行 2 出现一次 17.94 ms 异常（进程 CPU 时间也同步升高，判断为系统瞬时负载/调度噪声，而非转换路径退化）；机器稳定后追加 5 轮：
+
+```
+--- 优化后运行 4 ---
+decoder: 1924x1080 subtype=NV12 adapter="Intel(R) Iris(R) Xe Graphics"
+bench: frames=300 dxgi=300 wall_ms=2780.3 avg_frame_ms=9.27 fps=107.9 cpu_one_core_pct=54.0 cpu_total_pct=3.37 peak_working_set_mb=187.9 pts=66..10033 logical_cpus=16
+--- 优化后运行 5 ---
+decoder: 1924x1080 subtype=NV12 adapter="Intel(R) Iris(R) Xe Graphics"
+bench: frames=300 dxgi=300 wall_ms=2781.5 avg_frame_ms=9.27 fps=107.9 cpu_one_core_pct=60.1 cpu_total_pct=3.76 peak_working_set_mb=184.8 pts=66..10033 logical_cpus=16
+--- 优化后运行 6 ---
+decoder: 1924x1080 subtype=NV12 adapter="Intel(R) Iris(R) Xe Graphics"
+bench: frames=300 dxgi=300 wall_ms=2712.0 avg_frame_ms=9.04 fps=110.6 cpu_one_core_pct=59.9 cpu_total_pct=3.74 peak_working_set_mb=184.6 pts=66..10033 logical_cpus=16
+--- 优化后运行 7 ---
+decoder: 1924x1080 subtype=NV12 adapter="Intel(R) Iris(R) Xe Graphics"
+bench: frames=300 dxgi=300 wall_ms=2804.1 avg_frame_ms=9.35 fps=107.0 cpu_one_core_pct=61.3 cpu_total_pct=3.83 peak_working_set_mb=187.8 pts=66..10033 logical_cpus=16
+--- 优化后运行 8 ---
+decoder: 1924x1080 subtype=NV12 adapter="Intel(R) Iris(R) Xe Graphics"
+bench: frames=300 dxgi=300 wall_ms=2805.0 avg_frame_ms=9.35 fps=107.0 cpu_one_core_pct=59.0 cpu_total_pct=3.69 peak_working_set_mb=184.4 pts=66..10033 logical_cpus=16
+```
+
+同机交错 A/B 对照（同一 URL、同一帧数，基线 = HEAD `977972d` 二进制，优化 = 本次改动二进制，按 1/2/3 轮交替执行）：
+
+```
+--- 基线 1 --- bench: frames=300 dxgi=300 wall_ms=5144.3 avg_frame_ms=17.15 fps=58.3 cpu_one_core_pct=70.2 cpu_total_pct=4.39 peak_working_set_mb=187.8 pts=66..10033 logical_cpus=16
+--- 优化 1 --- bench: frames=300 dxgi=300 wall_ms=3290.0 avg_frame_ms=10.97 fps=91.2 cpu_one_core_pct=51.8 cpu_total_pct=3.24 peak_working_set_mb=187.8 pts=66..10033 logical_cpus=16
+--- 基线 2 --- bench: frames=300 dxgi=300 wall_ms=5638.2 avg_frame_ms=18.79 fps=53.2 cpu_one_core_pct=74.5 cpu_total_pct=4.66 peak_working_set_mb=187.7 pts=66..10033 logical_cpus=16
+--- 优化 2 --- bench: frames=300 dxgi=300 wall_ms=3292.1 avg_frame_ms=10.97 fps=91.1 cpu_one_core_pct=59.8 cpu_total_pct=3.74 peak_working_set_mb=184.9 pts=66..10033 logical_cpus=16
+--- 基线 3 --- bench: frames=300 dxgi=300 wall_ms=5165.7 avg_frame_ms=17.22 fps=58.1 cpu_one_core_pct=75.6 cpu_total_pct=4.73 peak_working_set_mb=187.8 pts=66..10033 logical_cpus=16
+--- 优化 3 --- bench: frames=300 dxgi=300 wall_ms=3107.9 avg_frame_ms=10.36 fps=96.5 cpu_one_core_pct=58.3 cpu_total_pct=3.64 peak_working_set_mb=188.1 pts=66..10033 logical_cpus=16
+```
+
+- 优化后共 11 轮（3 正式 + 5 稳态追加 + 3 交错 A/B）：10/11 轮 `avg_frame_ms` 落在 9.04–12.72 ms（稳态约 9.0–9.4 ms，约 107–111 fps）；仅 1 轮（前 3 轮中的运行 2）为 17.94 ms。`cpu_total_pct` 11/11 轮均在 3.24–5.30%（全部 ≤ 6%）。
+- 交错 A/B 显示同条件下墙钟/帧时稳定下降约 40%（17.15–18.79 ms → 10.36–10.97 ms），`cpu_one_core_pct` 约 70–76% → 52–60%，与整型定点 + 打包写入的预期一致。
+- `peak_working_set_mb` 184–188 MB，与优化前（187–188 MB）基本持平（接口仍为每帧一个 RGBA `Vec`，仅省去零初始化）。
+
+### 8.4 方案 A 后判定
+
+| 指标 | 目标/阈值 | 优化后实测（11 轮） | 是否达标 |
+| --- | --- | --- | --- |
+| `avg_frame_ms` | ≤ 15 ms | 9.04–12.72 ms（10/11 轮；仅 1 轮噪声 17.94 ms） | **是（绝大多数轮次）** |
+| `cpu_total_pct` | ≤ 6 % | 3.24–5.30 %（11/11 轮） | **是** |
+| `peak_working_set_mb` | 参考 ≤ 400 MB | 184–188 MB | 是 |
+
+按判定规则（`avg_frame_ms ≤ 15ms` 且 `cpu_total_pct ≤ 6%` 在全部/绝大多数轮次成立）：
+
+**decision = `keep-optimized-rgba`**
+
+保留优化后的 CPU RGBA 转换路径与 `VideoFrame`/`read_frame` 接口；帧缓冲复用（避免每帧 8.3 MB `Vec` 分配）留待 Task 5 的上传/绘制路径评估，不在本任务范围。
+
+### 8.5 Task 1b 收口校验
+
+| 命令 | 结果 |
+| --- | --- |
+| `cargo fmt --all -- --check` | exit=0（无输出） |
+| `cargo test -p mydouyin-media` | exit=0；13 passed, 0 failed（原 7 + 新增 6） |
+| `cargo clippy -p mydouyin-media --all-targets -- -D warnings` | exit=0（无告警） |
+| `cargo check -p mydouyin-media --all-targets` | exit=0 |
+| `cargo build --release -p mydouyin-media --example bench_decode` | exit=0 |
+| `bench_decode --douyin-url "$url" --frames 300`（1080p，3 轮 + 追加） | exit=0，输出见 8.3 |

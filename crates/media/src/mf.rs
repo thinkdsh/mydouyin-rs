@@ -350,7 +350,34 @@ impl MfDecoder {
     }
 }
 
+/// 单个 NV12 像素的 BT.601 limited-range 整型定点 → 打包 RGBA（小端 `[r,g,b,255]`）。
+///
+/// `d = u - 128`、`e = v - 128` 由调用方预先计算，便于一对像素共享同一组色度。
+#[inline(always)]
+fn nv12_pixel_u32(y: i32, d: i32, e: i32) -> u32 {
+    let c = 298 * (y - 16);
+    let r = ((c + 409 * e + 128) >> 8).clamp(0, 255) as u32;
+    let g = ((c - 100 * d - 208 * e + 128) >> 8).clamp(0, 255) as u32;
+    let b = ((c + 516 * d + 128) >> 8).clamp(0, 255) as u32;
+    r | (g << 8) | (b << 16) | 0xff00_0000
+}
+
+/// 纯像素转换辅助函数（单测校验使用；生产路径直接走 `nv12_pixel_u32` 打包写出）。
+#[cfg(test)]
+fn nv12_to_rgba(y: u8, u: u8, v: u8) -> [u8; 4] {
+    let px = nv12_pixel_u32(y as i32, u as i32 - 128, v as i32 - 128);
+    [
+        px as u8,
+        (px >> 8) as u8,
+        (px >> 16) as u8,
+        (px >> 24) as u8,
+    ]
+}
+
 /// `storage_h` 是解码纹理的分配高度（可能大于可见高度），`w`/`h` 为可见视频尺寸。
+///
+/// 输出直接写入 `Vec::with_capacity(w * h * 4)` 的未初始化内存，所有字节写完后才 `set_len`，
+/// 避免逐帧 `vec![0u8; …]` 的零初始化开销。
 unsafe fn convert_surface(
     ptr: *const u8,
     pitch: usize,
@@ -359,51 +386,205 @@ unsafe fn convert_surface(
     h: usize,
     format: DXGI_FORMAT,
 ) -> Result<Vec<u8>> {
-    let mut out = vec![0u8; w * h * 4];
+    let len = w * h * 4;
+    let mut out: Vec<u8> = Vec::with_capacity(len);
+    let dst_base = out.as_mut_ptr();
     if format == DXGI_FORMAT_B8G8R8A8_UNORM || format == DXGI_FORMAT_R8G8B8A8_UNORM {
         let swap = format == DXGI_FORMAT_B8G8R8A8_UNORM;
         for row in 0..h {
-            let src = std::slice::from_raw_parts(ptr.add(row * pitch), w * 4);
-            let dst = &mut out[row * w * 4..(row + 1) * w * 4];
-            for x in 0..w {
-                let (r, g, b) = if swap {
-                    (src[x * 4 + 2], src[x * 4 + 1], src[x * 4])
-                } else {
-                    (src[x * 4], src[x * 4 + 1], src[x * 4 + 2])
-                };
-                dst[x * 4] = r;
-                dst[x * 4 + 1] = g;
-                dst[x * 4 + 2] = b;
-                dst[x * 4 + 3] = 255;
+            let src = ptr.add(row * pitch) as *const u32;
+            let dst = dst_base.add(row * w * 4) as *mut u32;
+            if swap {
+                // BGRA（内存序 B,G,R,A）→ RGBA，整像素 u32 读写。
+                for x in 0..w {
+                    let px = src.add(x).read_unaligned();
+                    let r = (px >> 16) & 0xff;
+                    let g = (px >> 8) & 0xff;
+                    let b = px & 0xff;
+                    dst.add(x)
+                        .write_unaligned(r | (g << 8) | (b << 16) | (0xff << 24));
+                }
+            } else {
+                // RGBA：保留 RGB，Alpha 固定 255。
+                for x in 0..w {
+                    let px = src.add(x).read_unaligned();
+                    dst.add(x).write_unaligned((px & 0x00ff_ffff) | 0xff00_0000);
+                }
             }
         }
-        Ok(out)
     } else if format == DXGI_FORMAT_NV12 {
-        // 平面布局：Y 平面 h 行，其后 UV 平面 h/2 行，行跨距相同。
+        // 平面布局：Y 平面 storage_h 行，其后 UV 平面 storage_h/2 行，行跨距均为 pitch。
         let y_ptr = ptr;
         let uv_ptr = ptr.add(pitch * storage_h);
+        // 水平相邻两像素共享同一组 U/V：成对处理并用 u32 打包写出；奇数宽度末尾单独处理一列。
+        let pairs = w / 2;
+        let has_tail = w % 2 != 0;
         for row in 0..h {
-            for col in 0..w {
-                let y = *y_ptr.add(row * pitch + col) as f32;
-                let uv_row = row / 2;
+            let y_row = y_ptr.add(row * pitch);
+            let uv_row = uv_ptr.add((row / 2) * pitch);
+            let dst = dst_base.add(row * w * 4) as *mut u32;
+            for pair in 0..pairs {
+                let u = *uv_row.add(pair * 2) as i32 - 128;
+                let v = *uv_row.add(pair * 2 + 1) as i32 - 128;
+                let y0 = *y_row.add(pair * 2) as i32;
+                let y1 = *y_row.add(pair * 2 + 1) as i32;
+                dst.add(pair * 2).write_unaligned(nv12_pixel_u32(y0, u, v));
+                dst.add(pair * 2 + 1)
+                    .write_unaligned(nv12_pixel_u32(y1, u, v));
+            }
+            if has_tail {
+                let col = w - 1;
                 let uv_col = (col / 2) * 2;
-                let u = *uv_ptr.add(uv_row * pitch + uv_col) as f32 - 128.0;
-                let v = *uv_ptr.add(uv_row * pitch + uv_col + 1) as f32 - 128.0;
-                let yy = (y - 16.0) * 1.164;
-                let r = (yy + 1.596 * v).clamp(0.0, 255.0) as u8;
-                let g = (yy - 0.392 * u - 0.813 * v).clamp(0.0, 255.0) as u8;
-                let b = (yy + 2.017 * u).clamp(0.0, 255.0) as u8;
-                let i = (row * w + col) * 4;
-                out[i] = r;
-                out[i + 1] = g;
-                out[i + 2] = b;
-                out[i + 3] = 255;
+                let u = *uv_row.add(uv_col) as i32 - 128;
+                let v = *uv_row.add(uv_col + 1) as i32 - 128;
+                let y = *y_row.add(col) as i32;
+                dst.add(col).write_unaligned(nv12_pixel_u32(y, u, v));
             }
         }
-        Ok(out)
     } else {
-        Err(MediaError::Msg(format!(
+        return Err(MediaError::Msg(format!(
             "unsupported decoded surface format {format:?}"
-        )))
+        )));
+    }
+    out.set_len(len);
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 旧 f32 标量参考实现（Task 1 基线），用于校验整型定点转换误差。
+    fn f32_reference(y: u8, u: u8, v: u8) -> [u8; 4] {
+        let y = y as f32;
+        let u = u as f32 - 128.0;
+        let v = v as f32 - 128.0;
+        let yy = (y - 16.0) * 1.164;
+        let r = (yy + 1.596 * v).clamp(0.0, 255.0) as u8;
+        let g = (yy - 0.392 * u - 0.813 * v).clamp(0.0, 255.0) as u8;
+        let b = (yy + 2.017 * u).clamp(0.0, 255.0) as u8;
+        [r, g, b, 255]
+    }
+
+    #[test]
+    fn nv12_helper_known_values() {
+        assert_eq!(nv12_to_rgba(16, 128, 128), [0, 0, 0, 255]);
+        assert_eq!(nv12_to_rgba(235, 128, 128), [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn nv12_helper_matches_f32_reference() {
+        let luma = [0u8, 16, 32, 64, 100, 128, 160, 200, 235, 255];
+        let chroma = [0u8, 64, 128, 192, 255];
+        for &y in &luma {
+            for &u in &chroma {
+                for &v in &chroma {
+                    let got = nv12_to_rgba(y, u, v);
+                    let reference = f32_reference(y, u, v);
+                    assert_eq!(got[3], 255, "alpha: y={y} u={u} v={v}");
+                    for ch in 0..3 {
+                        let diff = (got[ch] as i32 - reference[ch] as i32).abs();
+                        assert!(
+                            diff <= 2,
+                            "ch{ch} y={y} u={u} v={v}: got={} ref={} diff={diff}",
+                            got[ch],
+                            reference[ch]
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn convert_surface_nv12_pitch_storage_and_pairs() {
+        // 可见 4x2，pitch=8，storage_h=4（纹理分配高度大于可见高度）。
+        let (w, h, pitch, storage_h) = (4usize, 2usize, 8usize, 4usize);
+        let mut buf = vec![0u8; pitch * storage_h + pitch * (storage_h / 2)];
+        let y_rows: [[u8; 4]; 2] = [[16, 40, 80, 120], [160, 200, 235, 255]];
+        for (row, values) in y_rows.iter().enumerate() {
+            buf[row * pitch..row * pitch + w].copy_from_slice(values);
+        }
+        // UV 平面位于 pitch * storage_h，两行共享同一 UV 行：pair0=(128,128)，pair1=(180,90)。
+        let uv_off = pitch * storage_h;
+        buf[uv_off] = 128;
+        buf[uv_off + 1] = 128;
+        buf[uv_off + 2] = 180;
+        buf[uv_off + 3] = 90;
+        let out = unsafe {
+            convert_surface(buf.as_ptr(), pitch, storage_h, w, h, DXGI_FORMAT_NV12)
+                .expect("convert NV12")
+        };
+        assert_eq!(out.len(), w * h * 4);
+        let expected = |y: u8, u: u8, v: u8| nv12_to_rgba(y, u, v);
+        for (row, values) in y_rows.iter().enumerate() {
+            for (col, &y) in values.iter().enumerate() {
+                let (u, v) = if col < 2 { (128, 128) } else { (180, 90) };
+                let exp = expected(y, u, v);
+                let i = (row * w + col) * 4;
+                assert_eq!(
+                    out[i..i + 4],
+                    exp,
+                    "row={row} col={col} got={:?} exp={exp:?}",
+                    &out[i..i + 4]
+                );
+                assert_eq!(out[i + 3], 255);
+            }
+        }
+    }
+
+    #[test]
+    fn convert_surface_nv12_odd_width() {
+        // 奇数宽度 3x2：前两列共享 pair0，末列使用 pair1 的 U/V。
+        let (w, h, pitch, storage_h) = (3usize, 2usize, 6usize, 2usize);
+        let mut buf = vec![0u8; pitch * storage_h + pitch * (storage_h / 2)];
+        let y_rows: [[u8; 3]; 2] = [[16, 100, 235], [50, 150, 220]];
+        for (row, values) in y_rows.iter().enumerate() {
+            buf[row * pitch..row * pitch + w].copy_from_slice(values);
+        }
+        let uv_off = pitch * storage_h;
+        // pair0: u=100,v=200；pair1: u=60,v=180。
+        buf[uv_off] = 100;
+        buf[uv_off + 1] = 200;
+        buf[uv_off + 2] = 60;
+        buf[uv_off + 3] = 180;
+        let out = unsafe {
+            convert_surface(buf.as_ptr(), pitch, storage_h, w, h, DXGI_FORMAT_NV12)
+                .expect("convert NV12 odd width")
+        };
+        assert_eq!(out.len(), w * h * 4);
+        for (row, values) in y_rows.iter().enumerate() {
+            for (col, &y) in values.iter().enumerate() {
+                let (u, v) = if col < 2 { (100, 200) } else { (60, 180) };
+                let exp = nv12_to_rgba(y, u, v);
+                let i = (row * w + col) * 4;
+                assert_eq!(out[i..i + 4], exp, "row={row} col={col}");
+                assert_eq!(out[i + 3], 255);
+            }
+        }
+    }
+
+    #[test]
+    fn convert_surface_bgra_and_rgba() {
+        let bgra = [10u8, 20, 30, 40, 50, 60, 70, 80];
+        let out = unsafe {
+            convert_surface(bgra.as_ptr(), 8, 1, 2, 1, DXGI_FORMAT_B8G8R8A8_UNORM)
+                .expect("convert BGRA")
+        };
+        assert_eq!(out, vec![30, 20, 10, 255, 70, 60, 50, 255]);
+
+        let rgba = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        let out = unsafe {
+            convert_surface(rgba.as_ptr(), 8, 1, 2, 1, DXGI_FORMAT_R8G8B8A8_UNORM)
+                .expect("convert RGBA")
+        };
+        assert_eq!(out, vec![1, 2, 3, 255, 5, 6, 7, 255]);
+    }
+
+    #[test]
+    fn convert_surface_rejects_unknown_format() {
+        let buf = [0u8; 16];
+        let res = unsafe { convert_surface(buf.as_ptr(), 8, 1, 2, 1, DXGI_FORMAT(0)) };
+        assert!(res.is_err());
     }
 }

@@ -14,11 +14,14 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use mydouyin_api::web::{WebPage, WebPageError};
+use mydouyin_api::web::{
+    build_verify_probe_js, passport_verify_js, verify_probe_passed, VerifyFlowMode,
+    VerifyFlowResult, WebPage, WebPageError, CAPTCHA_STATE_JS, VERIFY_LAYOUT_JS,
+};
 use serde::Deserialize;
 use windows::Win32::Foundation::HWND;
 
-use crate::controller::{self, WebError, WebHost};
+use crate::controller::{self, WebCookie, WebError, WebHost};
 use crate::sign_page::{parse_inner_json, PAGE_STATE_JS, READ_SIGN_PAGE_HTML};
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -124,6 +127,11 @@ enum Cmd {
         url: Option<String>,
         timeout: Duration,
         reply: Sender<Result<(), WebPageError>>,
+    },
+    VerifyFlow {
+        mode: VerifyFlowMode,
+        timeout: Duration,
+        reply: Sender<Result<VerifyFlowResult, WebPageError>>,
     },
     Cookies {
         reply: Sender<Result<Vec<(String, String)>, WebPageError>>,
@@ -274,11 +282,15 @@ fn page_get_wait(timeout: Duration) -> Duration {
     timeout.saturating_add(host_ready_budget())
 }
 
-/// open_verify 命令等待上限：窗口超时（上限 180s）+ 关闭/销毁窗口的清理预算。
+/// open_verify / verify_flow 命令等待上限：窗口超时（上限 180s）+ 关闭/销毁窗口的清理预算。
 fn open_verify_wait(timeout: Duration) -> Duration {
     timeout
         .min(MAX_VERIFY_TIMEOUT)
         .saturating_add(VERIFY_CLEANUP_MARGIN)
+}
+
+fn verify_flow_wait(timeout: Duration) -> Duration {
+    open_verify_wait(timeout)
 }
 
 /// Cookie 读写命令等待上限：覆盖按需创建 WebView2 宿主（`ensure_webview`）的开销。
@@ -311,6 +323,19 @@ impl WebPage for WritePageHost {
         let url = url.map(str::to_string);
         self.request(open_verify_wait(timeout), |reply| Cmd::OpenVerify {
             url,
+            timeout,
+            reply,
+        })
+    }
+
+    fn run_verify_flow(
+        &self,
+        mode: &VerifyFlowMode,
+        timeout: Duration,
+    ) -> Result<VerifyFlowResult, WebPageError> {
+        let mode = mode.clone();
+        self.request(verify_flow_wait(timeout), |reply| Cmd::VerifyFlow {
+            mode,
             timeout,
             reply,
         })
@@ -359,7 +384,9 @@ fn handle_cmd(state: &mut HostState, cmd: Cmd) -> bool {
             return false;
         }
         Cmd::Prepare { reply } => {
-            let res = state.ensure_ready();
+            let res = state
+                .ensure_ready()
+                .and_then(|()| state.prepare_douyin_write_cookies());
             let _ = reply.send(res);
         }
         Cmd::Eval { js, timeout, reply } => {
@@ -383,6 +410,14 @@ fn handle_cmd(state: &mut HostState, cmd: Cmd) -> bool {
             reply,
         } => {
             let res = state.open_verify(url.as_deref(), timeout);
+            let _ = reply.send(res);
+        }
+        Cmd::VerifyFlow {
+            mode,
+            timeout,
+            reply,
+        } => {
+            let res = state.run_verify_flow(&mode, timeout);
             let _ = reply.send(res);
         }
         Cmd::Cookies { reply } => {
@@ -596,6 +631,55 @@ impl HostState {
             .map_err(|e| map_web_error(e, self.window))
     }
 
+    /// 移植 Go `PrepareDouyinWrite`：把仅存在于 `www.douyin.com` 的登录 Cookie
+    /// 复制给 `www-hj.douyin.com`（写宿主）。只读取当前 WebView Cookie，不打印值。
+    fn prepare_douyin_write_cookies(&mut self) -> Result<(), WebPageError> {
+        let host = self.host.as_ref().ok_or(WebPageError::Closed)?;
+        let www = host
+            .cookies_for("https://www.douyin.com/")
+            .map_err(|e| WebPageError::Unavailable(format!("读取抖音网页 Cookie 失败：{e}")))?;
+        let write = host
+            .cookies_for("https://www-hj.douyin.com/")
+            .map_err(|e| WebPageError::Unavailable(format!("读取抖音写宿主 Cookie 失败：{e}")))?;
+        let mut all = www;
+        all.extend(write);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        let pending = plan_write_host_cookies(&all, now).map_err(|e| match e {
+            WriteCookieError::NeedLogin => WebPageError::Unavailable(
+                "抖音网页登录已失效，请重新扫码登录或导入 Cookie".to_string(),
+            ),
+            WriteCookieError::Conflict => {
+                WebPageError::Unavailable("无法确认抖音网页登录状态，请稍后重试".to_string())
+            }
+        })?;
+        for cookie in &pending {
+            host.add_cookie(cookie)
+                .map_err(|e| WebPageError::Unavailable(format!("同步写宿主 Cookie 失败：{e}")))?;
+        }
+        Ok(())
+    }
+
+    /// 可见验证流程（参考 Go PassportVerifyJS / runVerificationLoop）。
+    fn run_verify_flow(
+        &self,
+        mode: &VerifyFlowMode,
+        timeout: Duration,
+    ) -> Result<VerifyFlowResult, WebPageError> {
+        let timeout = timeout.min(MAX_VERIFY_TIMEOUT);
+        let deadline = Instant::now() + timeout;
+        match mode {
+            VerifyFlowMode::Passport { decision } => {
+                run_passport_flow(&self.user_data_dir, decision, deadline)
+            }
+            VerifyFlowMode::Captcha { probe_path_query } => {
+                run_captcha_flow(&self.user_data_dir, probe_path_query, deadline)
+            }
+        }
+    }
+
     /// 在同一 STA 线程上创建可见验证窗口（共享 `user_data_dir` 环境），直到窗口关闭
     /// 或超时（最长 180s）后销毁；已存在的隐藏签名页宿主保持不变。
     fn open_verify(&mut self, url: Option<&str>, timeout: Duration) -> Result<(), WebPageError> {
@@ -644,6 +728,374 @@ impl HostState {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 写宿主 Cookie 迁移（移植 Go PrepareDouyinWrite）
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WriteCookieError {
+    NeedLogin,
+    Conflict,
+}
+
+fn douyin_write_cookie(name: &str) -> bool {
+    matches!(
+        name,
+        "sessionid"
+            | "sessionid_ss"
+            | "sid_tt"
+            | "sid_guard"
+            | "passport_csrf_token"
+            | "passport_csrf_token_default"
+    )
+}
+
+/// 纯逻辑：根据所有 douyin 域 Cookie 计算需要补充到 `www-hj.douyin.com` 的 host-only
+/// Cookie（对应 Go `PrepareDouyinWrite`）。返回 `NeedLogin`（缺 sessionid）或 `Conflict`
+/// （www/shared/write 的 sessionid 不一致）。不记录/输出任何值。
+fn plan_write_host_cookies(
+    cookies: &[WebCookie],
+    now_unix: f64,
+) -> Result<Vec<WebCookie>, WriteCookieError> {
+    use std::collections::HashMap;
+    let mut www: HashMap<String, &WebCookie> = HashMap::new();
+    let mut shared: HashMap<String, String> = HashMap::new();
+    let mut write: HashMap<String, String> = HashMap::new();
+    for ck in cookies {
+        if !douyin_write_cookie(&ck.name)
+            || ck.value.is_empty()
+            || (!ck.path.is_empty() && ck.path != "/")
+        {
+            continue;
+        }
+        if ck.expires > 0.0 && ck.expires <= now_unix {
+            continue;
+        }
+        let domain = ck.domain.trim_start_matches('.').to_ascii_lowercase();
+        match domain.as_str() {
+            "www.douyin.com" => {
+                www.insert(ck.name.clone(), ck);
+            }
+            "douyin.com" => {
+                shared.insert(ck.name.clone(), ck.value.clone());
+            }
+            "www-hj.douyin.com" => {
+                write.insert(ck.name.clone(), ck.value.clone());
+            }
+            _ => {}
+        }
+    }
+    let login = shared
+        .get("sessionid")
+        .filter(|v| !v.is_empty())
+        .cloned()
+        .or_else(|| www.get("sessionid").map(|c| c.value.clone()))
+        .unwrap_or_default();
+    if login.is_empty() {
+        return Err(WriteCookieError::NeedLogin);
+    }
+    for other in [
+        www.get("sessionid").map(|c| c.value.as_str()).unwrap_or(""),
+        write.get("sessionid").map(String::as_str).unwrap_or(""),
+    ] {
+        if !other.is_empty() && other != login {
+            return Err(WriteCookieError::Conflict);
+        }
+    }
+    let mut pending = Vec::new();
+    for (name, ck) in www {
+        if shared.get(&name).is_some_and(|v| !v.is_empty())
+            || write.get(&name).is_some_and(|v| !v.is_empty())
+        {
+            continue;
+        }
+        pending.push(WebCookie {
+            name: name.clone(),
+            value: ck.value.clone(),
+            domain: "www-hj.douyin.com".to_string(),
+            path: "/".to_string(),
+            expires: ck.expires,
+            secure: true,
+            http_only: ck.http_only || !name.starts_with("passport_csrf_"),
+        });
+    }
+    Ok(pending)
+}
+
+// ---------------------------------------------------------------------------
+// 可见验证页面
+// ---------------------------------------------------------------------------
+
+struct VisiblePage {
+    host: WebHost,
+    hwnd: HWND,
+}
+
+impl VisiblePage {
+    fn open(user_data_dir: &Path, title: &str) -> Result<Self, WebPageError> {
+        controller::set_dpi_awareness();
+        let hwnd = controller::create_window(title, 800, 900)
+            .map_err(|e| WebPageError::Unavailable(format!("创建验证窗口失败：{e}")))?;
+        controller::show_window(hwnd);
+        let host = match WebHost::create(hwnd, user_data_dir, true) {
+            Ok(host) => host,
+            Err(e) => {
+                controller::destroy_window(hwnd);
+                return Err(WebPageError::Unavailable(format!(
+                    "创建验证页 WebView2 失败：{e}"
+                )));
+            }
+        };
+        let page = Self { host, hwnd };
+        if let Err(e) = page.navigate_home() {
+            page.close();
+            return Err(e);
+        }
+        Ok(page)
+    }
+
+    fn navigate_home(&self) -> Result<(), WebPageError> {
+        // 先打页面标记再导航：新文档加载后标记消失，`wait_laid_out` 据此确认是
+        // 重新加载后的页面而不是旧文档（尤其 Passport stalled 重载重试时）。
+        let _ = self.host.execute_script("window.__mdNavMark = 1; true;");
+        self.host
+            .navigate("https://www.douyin.com/")
+            .map_err(|e| WebPageError::Js(e.to_string()))
+    }
+
+    /// 等待可见页面完成布局（`innerWidth>0 && innerHeight>0 && readyState==='complete'`）。
+    fn wait_laid_out(&self, deadline: Instant) -> Result<(), WebPageError> {
+        loop {
+            let _ = controller::pump_messages();
+            if controller::window_closed_handle(self.hwnd) {
+                return Err(WebPageError::Closed);
+            }
+            if Instant::now() >= deadline {
+                return Err(WebPageError::Timeout);
+            }
+            if let Ok(raw) = self.host.execute_script(VERIFY_LAYOUT_JS) {
+                if parse_js_bool(&raw) {
+                    return Ok(());
+                }
+            }
+            thread::sleep(POLL_INTERVAL);
+        }
+    }
+
+    fn close(self) {
+        self.host.close();
+        controller::destroy_window(self.hwnd);
+    }
+}
+
+fn parse_js_bool(raw: &str) -> bool {
+    match serde_json::from_str::<serde_json::Value>(raw.trim()) {
+        Ok(serde_json::Value::Bool(b)) => b,
+        Ok(serde_json::Value::String(s)) => s == "true",
+        _ => raw.trim() == "true",
+    }
+}
+
+fn parse_js_string(raw: &str) -> Option<String> {
+    serde_json::from_str::<String>(raw.trim()).ok().or_else(|| {
+        serde_json::from_str::<serde_json::Value>(raw.trim())
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string))
+    })
+}
+
+#[derive(Default, Deserialize)]
+struct PassportReply {
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    message: String,
+}
+
+#[derive(Default, Deserialize)]
+struct ProbeReply {
+    #[serde(default)]
+    status: u16,
+    #[serde(default, rename = "verifyHeader")]
+    verify_header: String,
+    #[serde(default)]
+    text: String,
+}
+
+const MSG_PASSPORT_FAILED: &str = "抖音身份验证未通过或已取消";
+const MSG_PASSPORT_UNAVAILABLE: &str = "抖音身份验证组件不可用，请稍后重试";
+const MSG_PASSPORT_STALLED: &str = "抖音的身份验证没有出现，可在抖音 App 里完成验证后再试";
+
+/// Passport 身份验证：在可见抖音页运行 `PassportVerifyJS`；`stalled` 时重载页面重试
+/// （最多 2 次重试，参考 Go `showPassportVerify`）。不把关闭窗口当作通过。
+fn run_passport_flow(
+    user_data_dir: &Path,
+    decision: &str,
+    deadline: Instant,
+) -> Result<VerifyFlowResult, WebPageError> {
+    let vp = VisiblePage::open(user_data_dir, "mydouyin-rs 验证")?;
+    let res = (|| -> Result<VerifyFlowResult, WebPageError> {
+        for attempt in 0..=2u8 {
+            if attempt > 0 {
+                vp.navigate_home()?;
+            }
+            vp.wait_laid_out(deadline)?;
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .ok_or(WebPageError::Timeout)?;
+            let js = passport_verify_js(decision);
+            let raw = match eval_async(&vp.host, vp.hwnd, &js, remaining) {
+                Ok(raw) => raw,
+                Err(WebPageError::Closed) => return Err(WebPageError::Closed),
+                Err(WebPageError::Timeout) => return Err(WebPageError::Timeout),
+                Err(e) => {
+                    if attempt == 2 {
+                        return Err(e);
+                    }
+                    continue;
+                }
+            };
+            let reply: PassportReply = serde_json::from_str(&raw).unwrap_or_default();
+            match reply.state.as_str() {
+                "passed" => {
+                    return Ok(VerifyFlowResult {
+                        passed: true,
+                        message: None,
+                    })
+                }
+                "stalled" => {
+                    if attempt == 2 {
+                        return Ok(VerifyFlowResult {
+                            passed: false,
+                            message: Some(MSG_PASSPORT_STALLED.to_string()),
+                        });
+                    }
+                }
+                "failed" => {
+                    let msg = if reply.message.trim().is_empty() {
+                        MSG_PASSPORT_FAILED.to_string()
+                    } else {
+                        format!("{MSG_PASSPORT_FAILED}（{}）", reply.message.trim())
+                    };
+                    return Ok(VerifyFlowResult {
+                        passed: false,
+                        message: Some(msg),
+                    });
+                }
+                _ => {
+                    return Ok(VerifyFlowResult {
+                        passed: false,
+                        message: Some(MSG_PASSPORT_UNAVAILABLE.to_string()),
+                    });
+                }
+            }
+        }
+        Ok(VerifyFlowResult {
+            passed: false,
+            message: Some(MSG_PASSPORT_STALLED.to_string()),
+        })
+    })();
+    vp.close();
+    res
+}
+
+/// Captcha 验证码兜底：在可见页轮询 `CaptchaStateJS`；页面没有验证码时探测被扣留读取
+/// （`verify_probe_passed`），只有返回真实非验证 JSON 才算通过。
+fn run_captcha_flow(
+    user_data_dir: &Path,
+    probe_path_query: &str,
+    deadline: Instant,
+) -> Result<VerifyFlowResult, WebPageError> {
+    let vp = VisiblePage::open(user_data_dir, "mydouyin-rs 验证")?;
+    let res = (|| -> Result<VerifyFlowResult, WebPageError> {
+        vp.wait_laid_out(deadline)?;
+        let probe_js = build_verify_probe_js(probe_path_query);
+        let mut saw_captcha = false;
+        let mut next_probe: Option<Instant> = None;
+        loop {
+            let _ = controller::pump_messages();
+            if controller::window_closed_handle(vp.hwnd) {
+                return Err(WebPageError::Closed);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(WebPageError::Timeout);
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let state = match eval_async(
+                &vp.host,
+                vp.hwnd,
+                CAPTCHA_STATE_JS,
+                remaining.min(Duration::from_secs(4)),
+            ) {
+                Ok(raw) => parse_js_string(&raw).unwrap_or_else(|| "unknown".to_string()),
+                Err(WebPageError::Closed) => return Err(WebPageError::Closed),
+                Err(WebPageError::Timeout) => {
+                    if Instant::now() >= deadline {
+                        return Err(WebPageError::Timeout);
+                    }
+                    "unknown".to_string()
+                }
+                Err(_) => "unknown".to_string(),
+            };
+            if state == "shown" || state == "hidden" {
+                saw_captcha = true;
+                next_probe = None;
+            }
+            let now = Instant::now();
+            let should_probe =
+                state == "none" && (saw_captcha || next_probe.is_none_or(|t| now >= t));
+            if should_probe {
+                let remaining = deadline.saturating_duration_since(now);
+                if remaining.is_zero() {
+                    return Err(WebPageError::Timeout);
+                }
+                saw_captcha = false;
+                let probe = eval_async(
+                    &vp.host,
+                    vp.hwnd,
+                    &probe_js,
+                    remaining.min(Duration::from_secs(15)),
+                );
+                let passed = match probe {
+                    Ok(raw) => {
+                        let reply: ProbeReply = serde_json::from_str(&raw).unwrap_or_default();
+                        verify_probe_passed(reply.status, &reply.verify_header, &reply.text)
+                    }
+                    Err(WebPageError::Closed) => return Err(WebPageError::Closed),
+                    Err(WebPageError::Timeout) => {
+                        if Instant::now() >= deadline {
+                            return Err(WebPageError::Timeout);
+                        }
+                        false
+                    }
+                    Err(_) => false,
+                };
+                if passed {
+                    return Ok(VerifyFlowResult {
+                        passed: true,
+                        message: None,
+                    });
+                }
+                next_probe = Some(Instant::now() + Duration::from_secs(2));
+            }
+            let wake = Instant::now() + Duration::from_millis(500);
+            while Instant::now() < wake {
+                let _ = controller::pump_messages();
+                if controller::window_closed_handle(vp.hwnd) {
+                    return Err(WebPageError::Closed);
+                }
+                if Instant::now() >= deadline {
+                    return Err(WebPageError::Timeout);
+                }
+                thread::sleep(TICK);
+            }
+        }
+    })();
+    vp.close();
+    res
+}
+
 fn map_web_error(e: WebError, hwnd: Option<HWND>) -> WebPageError {
     if let Some(hwnd) = hwnd {
         if controller::window_closed_handle(hwnd) {
@@ -669,10 +1121,11 @@ fn check_ready(host: &WebHost, hwnd: HWND) -> bool {
 /// 把异步 IIFE 函数体包装为「启动 + 写 `window.__mdEval` 标记」脚本。
 fn build_eval_wrapper(id: u64, js_body: &str) -> String {
     format!(
-        "(function(){{ const id = {id}; window.__mdEval = {{ id, done: false, ok: false, value: null, error: '' }}; \
+        "(function(){{ const id = {id}; \
+         if (!window.__mdEval || window.__mdEval.id <= id) window.__mdEval = {{ id, done: false, ok: false, value: null, error: '' }}; \
          (async () => {{ try {{ const v = await (async () => {{ {js_body} }})(); \
-           window.__mdEval = {{ id, done: true, ok: true, value: JSON.stringify(v === undefined ? null : v), error: '' }}; }} \
-         catch (e) {{ window.__mdEval = {{ id, done: true, ok: false, value: null, error: String(e) }}; }} }})(); \
+           if (!window.__mdEval || window.__mdEval.id <= id) window.__mdEval = {{ id, done: true, ok: true, value: JSON.stringify(v === undefined ? null : v), error: '' }}; }} \
+         catch (e) {{ if (!window.__mdEval || window.__mdEval.id <= id) window.__mdEval = {{ id, done: true, ok: false, value: null, error: String(e) }}; }} }})(); \
          return 'started'; }})()"
     )
 }
@@ -837,6 +1290,130 @@ mod tests {
             Duration::from_secs(30) + VERIFY_CLEANUP_MARGIN
         );
         assert!(VERIFY_CLEANUP_MARGIN >= Duration::from_secs(10));
+    }
+
+    #[test]
+    fn eval_wrapper_guards_against_stale_completion_clobber() {
+        let js = build_eval_wrapper(7, "return 1;");
+        // 启动与完成（成功/失败）都只在当前标记不更新时写入，旧异步求值晚到不能覆盖新标记。
+        let guards = js.matches("window.__mdEval.id <= id").count();
+        assert_eq!(guards, 3, "start + ok + error paths must guard by id: {js}");
+        assert!(js.contains("if (!window.__mdEval || window.__mdEval.id <= id)"));
+    }
+
+    #[test]
+    fn write_host_cookie_plan_copies_www_session_and_respects_existing() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        let ck = |name: &str, value: &str, domain: &str, path: &str, http_only: bool| WebCookie {
+            name: name.into(),
+            value: value.into(),
+            domain: domain.into(),
+            path: path.into(),
+            expires: -1.0,
+            secure: true,
+            http_only,
+        };
+        let cookies = vec![
+            ck("sessionid", "sess", "www.douyin.com", "/", false),
+            ck("sessionid_ss", "ss", ".www.douyin.com", "/", true),
+            ck("sid_guard", "guard", "douyin.com", "/", true),
+            ck("passport_csrf_token", "csrf", "www.douyin.com", "/", true),
+            ck(
+                "passport_csrf_token_default",
+                "csrf2",
+                "www.douyin.com",
+                "/",
+                false,
+            ),
+            ck("sid_tt", "tt", "www-hj.douyin.com", "/", true),
+            ck("unrelated", "x", "www.douyin.com", "/", true),
+            ck("badpath", "x", "www.douyin.com", "/a", true),
+        ];
+        let pending = plan_write_host_cookies(&cookies, now).expect("plan");
+        let mut names: Vec<String> = pending.iter().map(|c| c.name.clone()).collect();
+        names.sort();
+        // 已有 shared/write 的 sid_guard/sid_tt 不重复；仅复制 www host-only 的登录 Cookie。
+        assert_eq!(
+            names,
+            vec![
+                "passport_csrf_token",
+                "passport_csrf_token_default",
+                "sessionid",
+                "sessionid_ss"
+            ]
+        );
+        for c in &pending {
+            assert_eq!(c.domain, "www-hj.douyin.com");
+            assert_eq!(c.path, "/");
+            assert!(c.secure);
+        }
+        let by = |n: &str| pending.iter().find(|c| c.name == n).unwrap();
+        assert!(by("sessionid").http_only);
+        assert!(by("sessionid_ss").http_only);
+        // passport_csrf_* 允许非 HttpOnly（保留源标记，源为 true 时仍为 true）。
+        assert!(by("passport_csrf_token").http_only);
+        assert!(!by("passport_csrf_token_default").http_only);
+    }
+
+    #[test]
+    fn write_host_cookie_plan_requires_login_and_rejects_conflict() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        let mk = |name: &str, value: &str, domain: &str| WebCookie {
+            name: name.into(),
+            value: value.into(),
+            domain: domain.into(),
+            path: "/".into(),
+            expires: -1.0,
+            secure: false,
+            http_only: false,
+        };
+        // 缺 sessionid → NeedLogin。
+        assert_eq!(
+            plan_write_host_cookies(&[mk("ttwid", "t", "www.douyin.com")], now),
+            Err(WriteCookieError::NeedLogin)
+        );
+        // shared 与 write 的 sessionid 冲突 → Conflict。
+        assert_eq!(
+            plan_write_host_cookies(
+                &[
+                    mk("sessionid", "a", "douyin.com"),
+                    mk("sessionid", "b", "www-hj.douyin.com")
+                ],
+                now
+            ),
+            Err(WriteCookieError::Conflict)
+        );
+        assert_eq!(
+            plan_write_host_cookies(
+                &[
+                    mk("sessionid", "a", "douyin.com"),
+                    mk("sessionid", "b", "www.douyin.com")
+                ],
+                now
+            ),
+            Err(WriteCookieError::Conflict)
+        );
+        // 一致时无需复制（shared 已覆盖子域）。
+        assert!(
+            plan_write_host_cookies(&[mk("sessionid", "a", "douyin.com")], now)
+                .unwrap()
+                .is_empty()
+        );
+        // 过期 Cookie 被忽略，只剩其它 → NeedLogin。
+        let mut expired = mk("sessionid", "a", "www.douyin.com");
+        expired.expires = now - 10.0;
+        assert_eq!(
+            plan_write_host_cookies(&[expired], now),
+            Err(WriteCookieError::NeedLogin)
+        );
     }
 
     #[test]

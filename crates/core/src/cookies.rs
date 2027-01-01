@@ -70,10 +70,32 @@ pub fn sessionid(cookies: &[Cookie]) -> Option<String> {
         .map(|c| c.value.clone())
 }
 
+/// 组装 `Cookie` 请求头：同名 Cookie（例如来自 `.douyin.com` 与 `www.douyin.com`
+/// 两个子域）按名字去重，保留首个非空值（无值保留首个），跳过空名/含控制字符的值，
+/// 与 [`sessionid`] 的选择保持一致。保持首次出现顺序。
 pub fn cookie_header(cookies: &[Cookie]) -> String {
-    cookies
-        .iter()
-        .map(|c| format!("{}={}", c.name, c.value))
+    use std::collections::HashMap;
+    let mut order: Vec<&str> = Vec::new();
+    let mut chosen: HashMap<&str, &str> = HashMap::new();
+    for c in cookies {
+        if c.name.trim().is_empty() || !valid_cookie_value(&c.value) {
+            continue;
+        }
+        match chosen.get_mut(c.name.as_str()) {
+            Some(value) => {
+                if value.trim().is_empty() && !c.value.trim().is_empty() {
+                    *value = c.value.as_str();
+                }
+            }
+            None => {
+                chosen.insert(c.name.as_str(), c.value.as_str());
+                order.push(c.name.as_str());
+            }
+        }
+    }
+    order
+        .into_iter()
+        .filter_map(|name| chosen.get(name).map(|v| format!("{name}={v}")))
         .collect::<Vec<_>>()
         .join("; ")
 }
@@ -98,7 +120,7 @@ pub fn parse_import(raw: &str) -> Result<Vec<Cookie>, CookieImportError> {
     Ok(cookies)
 }
 
-fn valid_cookie_name(name: &str) -> bool {
+pub(crate) fn valid_cookie_name(name: &str) -> bool {
     if name.is_empty() {
         return false;
     }
@@ -107,7 +129,7 @@ fn valid_cookie_name(name: &str) -> bool {
 }
 
 /// Cookie 值不允许包含 CR/LF 及其它控制字符（防止请求头注入）。
-fn valid_cookie_value(value: &str) -> bool {
+pub(crate) fn valid_cookie_value(value: &str) -> bool {
     !value.bytes().any(|b| b < 0x20 || b == 0x7f)
 }
 
@@ -316,7 +338,7 @@ fn parse_header_cookies(header: &str) -> Vec<Cookie> {
         };
         let name = name.trim();
         let val = val.trim();
-        if !valid_cookie_name(name) || val.contains('\r') || val.contains('\n') {
+        if !valid_cookie_name(name) || !valid_cookie_value(val) {
             continue;
         }
         let cookie = Cookie {
@@ -732,6 +754,60 @@ mod tests {
             cookie_header(&cs),
             "sessionid=cmd_sess; unread=%7B%22ub%22%3A%22694%22%7D; foo=\"bar\"; ttwid=cmd_tw"
         );
+    }
+
+    #[test]
+    fn header_parser_rejects_all_control_chars() {
+        let header = "sessionid=sess; ctla=a\u{0001}b; ctlb=x\u{007f}y; ttwid=tt";
+        let cs = parse_import(header).unwrap();
+        assert_eq!(names(&cs), vec!["sessionid", "ttwid"]);
+        assert_eq!(cs[0].value, "sess");
+        assert_eq!(cs[1].value, "tt");
+    }
+
+    #[test]
+    fn cookie_header_dedupes_by_name_across_subdomains() {
+        let cs = vec![
+            Cookie {
+                name: "sessionid".into(),
+                value: "".into(),
+                domain: "www.douyin.com".into(),
+                path: "/".into(),
+                expires: 0,
+                secure: true,
+                http_only: true,
+            },
+            Cookie {
+                name: "sessionid".into(),
+                value: "sess".into(),
+                domain: ".douyin.com".into(),
+                path: "/".into(),
+                expires: 0,
+                secure: false,
+                http_only: true,
+            },
+            Cookie {
+                name: "sessionid".into(),
+                value: "other".into(),
+                domain: "www.douyin.com".into(),
+                path: "/".into(),
+                expires: 0,
+                secure: false,
+                http_only: true,
+            },
+            Cookie {
+                name: "ttwid".into(),
+                value: "tt".into(),
+                domain: ".douyin.com".into(),
+                path: "/".into(),
+                expires: 0,
+                secure: false,
+                http_only: false,
+            },
+        ];
+        // 首个 sessionid 为空值时采用后续非空值；之后的重复值忽略；保持首次出现顺序。
+        assert_eq!(cookie_header(&cs), "sessionid=sess; ttwid=tt");
+        assert_eq!(sessionid(&cs).as_deref(), Some("sess"));
     }
 
     #[test]

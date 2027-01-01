@@ -5,7 +5,7 @@ Rust 原生抖音 Windows 桌面客户端（Windows 优先、仅抖音单平台�
 - **技术路线**：egui/eframe + wgpu 原生 UI；Windows Media Foundation / D3D11 硬件解码；WebView2 仅用于登录与写操作签名页；不使用 FFmpeg / Electron / Tauri Web UI。
 - **数据获取**：直接调用抖音 Web API（`a_bogus` 签名），点赞、收藏、关注、评论等写操作在 WebView2 页面内由抖音官方安全脚本签名后发出。
 - **发布更新**：自研签名更新通道（Ed25519 签名清单 + SHA-256 + 可选增量补丁），GitHub Releases 与 Cloudflare R2 双源。
-- **当前状态**：M0 基础设施、M1 观看 MVP 与 M2 账号与互动已实现。M2 包含：账号/多账号管理与 DPAPI 存储、Cookie 导入（JSON 数组 / Cookie-Editor 包装 / 原始 Cookie 头 / Copy as cURL）、WebView2 隐藏签名页与全局写闸门、点赞/收藏/关注（乐观更新与回滚）、评论列表/楼中楼/表情/评论赞、发评论与回复（@ 提及 `text_extra`、表情、选择/拖拽/粘贴图片 ≤10MB、ImageX 直传无 Cookie）、弹幕展示与发送、Passport/Captcha 验证兜底与 Cookie 同步续期。证据见 `docs/spikes/m2-report.md`；M1 证据见 `docs/spikes/m1-report.md` 与 `PERFORMANCE.md`。（M2 真实账号写操作、真实验证流程触发、重启保持登录与抓包确认等真实链路项尚待人工确认，未写成通过，见 `docs/spikes/m2-report.md` §7；M1 完整 30 分钟强制 1080P soak、冷启动/空闲内存实测与部分人工交互项仍待人工确认，见 `docs/spikes/m1-report.md` §8 与 `PERFORMANCE.md` §4。）
+- **当前状态**：M0 基础设施、M1 观看 MVP 与 M2 账号与互动已实现。M2 包含：账号/多账号管理与 DPAPI 存储、Cookie 导入（JSON 数组 / Cookie-Editor 包装 / 原始 Cookie 头 / Copy as cURL）、WebView2 隐藏签名页与全局写闸门、点赞/收藏/关注（乐观更新与回滚）、评论列表/楼中楼/表情/评论赞、发评论与回复（@ 提及 `text_extra`、表情、选择/拖拽/粘贴图片 ≤10MB、ImageX 直传无 Cookie）、弹幕展示与发送、Passport/Captcha 可见页验证流程（`PassportVerifyJS` / 验证码状态+被扣留读取探测）与 Cookie 同步续期；写请求按参考实现分流（点赞/收藏/评论赞/弹幕发往 `www-hj.douyin.com`，关注/评论发布发往 `www.douyin.com`，写宿主登录 Cookie 由隐藏签名页 `prepare_write` 从 www host-only Cookie 复制）。证据见 `docs/spikes/m2-report.md`；M1 证据见 `docs/spikes/m1-report.md` 与 `PERFORMANCE.md`。（M2 真实账号写操作、真实验证流程触发、重启保持登录与抓包确认等真实链路项尚待人工确认，未写成通过，见 `docs/spikes/m2-report.md` §7；M1 完整 30 分钟强制 1080P soak、冷启动/空闲内存实测与部分人工交互项仍待人工确认，见 `docs/spikes/m1-report.md` §8 与 `PERFORMANCE.md` §4。）
 
 ## 文档
 

@@ -4,8 +4,11 @@
 //! `internal/dy/comment_publish.go`（评论验证码不自动重发）。
 //!
 //! 策略回顾：
-//! - Passport（身份验证）：打开可见验证窗口，窗口关闭/超时后自动重发待完成写操作一次；
-//! - Captcha（安全验证）：打开可见验证窗口；评论遇验证码**不自动重发**（提示用户手动重发），
+//! - 可见验证流程由 `WebPage::run_verify_flow` 在真实抖音页面内完成（Passport 运行
+//!   PassportVerifyJS，Captcha 轮询验证码并探测被扣留读取），只有 `passed == true`
+//!   才视为验证通过；窗口关闭/失败/超时不重发、不延长窗口；
+//! - Passport（身份验证）：通过后自动重发待完成写操作一次；
+//! - Captcha（安全验证）：通过后评论遇验证码**不自动重发**（提示用户手动重发），
 //!   其它写操作自动重发一次；验证通过后开启 180s 页内读取窗口；
 //! - 任意路线的自动重发最多一次，不级联自动重发；
 //! - 每次写/验证/页面操作后把页面 Cookie 同步回账号存储，但页面未登录快照绝不覆盖有效登录。
@@ -20,7 +23,8 @@ use std::time::{Duration, Instant};
 use mydouyin_api::comment::PublishMention;
 use mydouyin_api::http::ApiError;
 use mydouyin_api::web::{
-    parse_write_reply, WebPage, WebPageError, WriteKind, WritePriority, WriteReply,
+    parse_write_reply, VerifyFlowMode, VerifyFlowResult, WebPage, WebPageError, WriteKind,
+    WritePriority, WriteReply,
 };
 
 use crate::accounts::{is_valid_session, AccountStore, Accounts};
@@ -41,6 +45,9 @@ pub const MSG_READ_CANCELLED: &str = "账号已切换，操作已取消";
 pub const MSG_VERIFY_INCOMPLETE: &str = "验证未完成：请重试";
 /// 验证窗口在截止时间内未被用户关闭（超时，不算验证通过）。
 pub const MSG_VERIFY_TIMEOUT: &str = "验证未完成：超时";
+/// 写操作 Captcha 验证流程使用的被扣留读取探测路径（已登录 profile/self）。
+pub const WRITE_CAPTCHA_PROBE_PATH_QUERY: &str =
+    "/aweme/v1/web/user/profile/self/?device_platform=webapp&aid=6383&channel=channel_pc_web";
 
 /// 验证类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,8 +63,12 @@ pub enum VerifyKind {
 pub struct VerificationRequest {
     pub kind: VerifyKind,
     pub scene: String,
+    /// 原始 `x-tt-verify-passport-decision` header（Passport 流程使用）。
     pub decision: String,
+    /// `decision.url`（仅保留作展示/参考，不再直接导航到该资源地址）。
     pub url: Option<String>,
+    /// Captcha 流程探测路径+query（写操作固定 profile/self；Passport 为空）。
+    pub probe_path_query: String,
     pub pending: PendingWrite,
 }
 
@@ -411,11 +422,45 @@ pub fn verify_terminal_transition(kind: VerifyKind, outcome: &VerifyOutcome) -> 
     }
 }
 
-/// 执行可见验证页面并在需要时续接重发；由 core 后台线程调用。
+/// 把验证类型映射为可见页面的验证流程模式。
+pub fn verify_flow_mode(req: &VerificationRequest) -> VerifyFlowMode {
+    match req.kind {
+        VerifyKind::Passport => VerifyFlowMode::Passport {
+            decision: req.decision.clone(),
+        },
+        VerifyKind::Captcha => {
+            let probe = if req.probe_path_query.trim().is_empty() {
+                WRITE_CAPTCHA_PROBE_PATH_QUERY.to_string()
+            } else {
+                req.probe_path_query.clone()
+            };
+            VerifyFlowMode::Captcha {
+                probe_path_query: probe,
+            }
+        }
+    }
+}
+
+/// 合并可见验证流程结果与窗口错误为 `Ok(passed)` 或错误提示。
+fn flow_outcome(result: Result<VerifyFlowResult, WebPageError>) -> Result<bool, String> {
+    match result {
+        Ok(VerifyFlowResult { passed: true, .. }) => Ok(true),
+        Ok(VerifyFlowResult {
+            passed: false,
+            message,
+        }) => Err(message
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or_else(|| MSG_VERIFY_INCOMPLETE.to_string())),
+        Err(WebPageError::Timeout) => Err(MSG_VERIFY_TIMEOUT.to_string()),
+        Err(_) => Err(MSG_VERIFY_INCOMPLETE.to_string()),
+    }
+}
+
+/// 执行可见验证流程并在需要时续接重发；由 core 后台线程调用。
 ///
-/// - `open_verify_page` 阻塞直到用户关闭验证窗口或超时（180s）；只有用户关闭窗口
-///   （`Ok(())`）才继续。超时（`Timeout`）返回 `Message("验证未完成：超时")`，其它
-///   失败返回 `Message("验证未完成：请重试")`，均不重发；
+/// - 先调用 `page.run_verify_flow`（Passport 在可见页面运行 PassportVerifyJS；Captcha
+///   在可见页面轮询验证码并探测被扣留读取）；只有 `passed == true` 才视为验证通过；
+///   `passed == false`、超时或其它错误均返回 `Message(...)`，不重发、不延长窗口；
 /// - Passport 全部、Captcha 非评论：仅在重发阶段持有 `WriteGate(Interactive)`，调用
 ///   `eval_js(resend_js)` 一次并按 `classify_reply` 分类，不级联重试；
 /// - Captcha + 评论：不发出任何 JS，返回 `ManualRetry` 提示用户重新发送评论。
@@ -429,7 +474,7 @@ pub fn run_verification(
 }
 
 /// 同 [`run_verification`]，但允许账号切换/退出时置位 `cancel` 以阻止过期的自动重发
-/// （不中断已打开的可见验证窗口；窗口关闭后不再重发）。
+/// （不中断已打开的可见验证窗口；完成/失败后不再重发）。
 pub fn run_verification_cancellable(
     page: &dyn WebPage,
     gate: &WriteGate,
@@ -437,14 +482,10 @@ pub fn run_verification_cancellable(
     resend_timeout: Duration,
     cancel: Option<&AtomicBool>,
 ) -> VerifyOutcome {
-    match page.open_verify_page(req.url.as_deref(), VERIFY_PAGE_TIMEOUT) {
-        // 只有用户关闭窗口才视为验证完成（继续后续重发/提示）。
-        Ok(()) => {}
-        // 截止时间到期未被关闭：不视为验证通过，绝不自动重发。
-        Err(WebPageError::Timeout) => {
-            return VerifyOutcome::Message(MSG_VERIFY_TIMEOUT.to_string());
-        }
-        Err(_) => return VerifyOutcome::Message(MSG_VERIFY_INCOMPLETE.to_string()),
+    let mode = verify_flow_mode(req);
+    let result = page.run_verify_flow(&mode, VERIFY_PAGE_TIMEOUT);
+    if let Err(msg) = flow_outcome(result) {
+        return VerifyOutcome::Message(msg);
     }
     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
         return VerifyOutcome::Message("验证已取消".to_string());
@@ -542,7 +583,7 @@ fn verify_and_retry_read<G, H, V, S>(
 where
     G: FnMut(&str, &str) -> Result<Vec<u8>, WebPageError>,
     H: FnMut() -> Result<(), String>,
-    V: FnMut() -> Result<(), String>,
+    V: FnMut(&str) -> Result<(), String>,
     S: FnMut(),
 {
     if cancelled() {
@@ -557,7 +598,8 @@ where
     if cancelled() {
         return cancelled_read();
     }
-    if let Err(msg) = open_verify() {
+    let probe_path_query = page_read_target(path, query);
+    if let Err(msg) = open_verify(&probe_path_query) {
         return ReadExecution {
             result: Err(msg),
             verified: false,
@@ -609,7 +651,7 @@ where
     D: FnMut() -> Result<Vec<u8>, ApiError>,
     G: FnMut(&str, &str) -> Result<Vec<u8>, WebPageError>,
     H: FnMut() -> Result<(), String>,
-    V: FnMut() -> Result<(), String>,
+    V: FnMut(&str) -> Result<(), String>,
     S: FnMut(),
 {
     if cancelled() {
@@ -726,6 +768,17 @@ mod tests {
             Ok(())
         }
 
+        fn run_verify_flow(
+            &self,
+            _mode: &VerifyFlowMode,
+            _timeout: Duration,
+        ) -> Result<VerifyFlowResult, WebPageError> {
+            Ok(VerifyFlowResult {
+                passed: true,
+                message: None,
+            })
+        }
+
         fn cookies(&self) -> Result<Vec<(String, String)>, WebPageError> {
             self.cookies.clone()
         }
@@ -742,6 +795,10 @@ mod tests {
         open_calls: AtomicUsize,
         open_url: Mutex<Option<Option<String>>>,
         open_timeout_ms: AtomicU64,
+        flow_result: Mutex<Option<Result<VerifyFlowResult, WebPageError>>>,
+        flow_calls: AtomicUsize,
+        flow_mode: Mutex<Option<VerifyFlowMode>>,
+        flow_timeout_ms: AtomicU64,
         eval_replies: Mutex<VecDeque<Result<String, WebPageError>>>,
         eval_calls: AtomicUsize,
         eval_scripts: Mutex<Vec<String>>,
@@ -758,6 +815,10 @@ mod tests {
                 open_calls: AtomicUsize::new(0),
                 open_url: Mutex::new(None),
                 open_timeout_ms: AtomicU64::new(0),
+                flow_result: Mutex::new(None),
+                flow_calls: AtomicUsize::new(0),
+                flow_mode: Mutex::new(None),
+                flow_timeout_ms: AtomicU64::new(0),
                 eval_replies: Mutex::new(VecDeque::new()),
                 eval_calls: AtomicUsize::new(0),
                 eval_scripts: Mutex::new(Vec::new()),
@@ -768,8 +829,8 @@ mod tests {
             }
         }
 
-        fn with_open_error(self, err: WebPageError) -> Self {
-            *self.open_result.lock().unwrap() = Some(Err(err));
+        fn with_flow(self, result: Result<VerifyFlowResult, WebPageError>) -> Self {
+            *self.flow_result.lock().unwrap() = Some(result);
             self
         }
 
@@ -829,6 +890,25 @@ mod tests {
             self.open_timeout_ms
                 .store(timeout.as_millis() as u64, Ordering::SeqCst);
             self.open_result.lock().unwrap().take().unwrap_or(Ok(()))
+        }
+
+        fn run_verify_flow(
+            &self,
+            mode: &VerifyFlowMode,
+            timeout: Duration,
+        ) -> Result<VerifyFlowResult, WebPageError> {
+            self.flow_calls.fetch_add(1, Ordering::SeqCst);
+            *self.flow_mode.lock().unwrap() = Some(mode.clone());
+            self.flow_timeout_ms
+                .store(timeout.as_millis() as u64, Ordering::SeqCst);
+            self.flow_result
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap_or(Ok(VerifyFlowResult {
+                    passed: true,
+                    message: None,
+                }))
         }
 
         fn cookies(&self) -> Result<Vec<(String, String)>, WebPageError> {
@@ -919,8 +999,20 @@ mod tests {
             scene: "/aweme/v1/web/commit/item/digg/".to_string(),
             decision: r#"{"account_flow":"verify"}"#.to_string(),
             url: Some("https://cdn.example/verify.js".to_string()),
+            probe_path_query: if kind == VerifyKind::Captcha {
+                WRITE_CAPTCHA_PROBE_PATH_QUERY.to_string()
+            } else {
+                String::new()
+            },
             pending,
         }
+    }
+
+    fn failed_flow(message: &str) -> Result<VerifyFlowResult, WebPageError> {
+        Ok(VerifyFlowResult {
+            passed: false,
+            message: Some(message.to_string()),
+        })
     }
 
     fn ok_reply_raw() -> String {
@@ -1244,12 +1336,15 @@ mod tests {
             }
             other => panic!("expected Resent(Ok), got {other:?}"),
         }
-        assert_eq!(page.open_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(page.flow_calls.load(Ordering::SeqCst), 1);
         assert_eq!(
-            *page.open_url.lock().unwrap(),
-            Some(Some("https://cdn.example/verify.js".to_string()))
+            *page.flow_mode.lock().unwrap(),
+            Some(VerifyFlowMode::Passport {
+                decision: r#"{"account_flow":"verify"}"#.to_string()
+            })
         );
-        assert_eq!(page.open_timeout_ms.load(Ordering::SeqCst), 180_000);
+        assert_eq!(page.flow_timeout_ms.load(Ordering::SeqCst), 180_000);
+        assert_eq!(page.open_calls.load(Ordering::SeqCst), 0);
         assert_eq!(page.eval_calls.load(Ordering::SeqCst), 1);
         assert_eq!(page.eval_scripts.lock().unwrap()[0], "resend-js-marker");
         assert_eq!(page.eval_timeout_ms.load(Ordering::SeqCst), 60_000);
@@ -1357,9 +1452,65 @@ mod tests {
     }
 
     #[test]
+    fn passport_failed_unavailable_and_closed_do_not_resend() {
+        for (case, flow, want_msg) in [
+            (
+                "failed",
+                failed_flow("验证未通过或已取消"),
+                "验证未通过或已取消",
+            ),
+            (
+                "unavailable",
+                failed_flow("抖音身份验证组件不可用，请稍后重试"),
+                "抖音身份验证组件不可用，请稍后重试",
+            ),
+            (
+                "failed-empty-msg",
+                Ok(VerifyFlowResult {
+                    passed: false,
+                    message: None,
+                }),
+                MSG_VERIFY_INCOMPLETE,
+            ),
+        ] {
+            let page = MockPage::new()
+                .with_flow(flow)
+                .with_eval(Ok(ok_reply_raw()));
+            let gate = WriteGate::new();
+            let req = request(VerifyKind::Passport, like_pending());
+            let outcome = run_verification(&page, &gate, &req, RESEND_TIMEOUT);
+            match &outcome {
+                VerifyOutcome::Message(msg) => assert_eq!(msg, want_msg, "case {case}"),
+                other => panic!("expected Message for {case}, got {other:?}"),
+            }
+            assert_eq!(page.eval_calls.load(Ordering::SeqCst), 0, "case {case}");
+            let transition = verify_terminal_transition(VerifyKind::Captcha, &outcome);
+            assert!(!transition.apply_success);
+            assert!(!transition.on_page_until);
+        }
+
+        // 窗口被关闭（Closed）同样不算通过，不重发、不延长窗口。
+        let page = MockPage::new()
+            .with_flow(Err(WebPageError::Closed))
+            .with_eval(Ok(ok_reply_raw()));
+        let gate = WriteGate::new();
+        let req = request(VerifyKind::Captcha, like_pending());
+        let outcome = run_verification(&page, &gate, &req, RESEND_TIMEOUT);
+        match &outcome {
+            VerifyOutcome::Message(msg) => assert_eq!(msg, MSG_VERIFY_INCOMPLETE),
+            other => panic!("expected Message for closed, got {other:?}"),
+        }
+        assert_eq!(page.eval_calls.load(Ordering::SeqCst), 0);
+        let transition = verify_terminal_transition(VerifyKind::Captcha, &outcome);
+        assert!(!transition.apply_success);
+        assert!(!transition.on_page_until);
+        assert_eq!(transition.error.as_deref(), Some(MSG_VERIFY_INCOMPLETE));
+    }
+
+    #[test]
     fn open_verify_timeout_returns_timeout_message_without_resend() {
         let page = MockPage::new()
-            .with_open_error(WebPageError::Timeout)
+            .with_flow(Err(WebPageError::Timeout))
             .with_eval(Ok(ok_reply_raw()));
         let gate = WriteGate::new();
         let req = request(VerifyKind::Passport, like_pending());
@@ -1368,7 +1519,8 @@ mod tests {
             VerifyOutcome::Message(msg) => assert_eq!(msg, MSG_VERIFY_TIMEOUT),
             other => panic!("expected Message(超时), got {other:?}"),
         }
-        assert_eq!(page.open_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(page.flow_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(page.open_calls.load(Ordering::SeqCst), 0);
         assert_eq!(page.eval_calls.load(Ordering::SeqCst), 0);
         let transition = verify_terminal_transition(VerifyKind::Captcha, &outcome);
         assert!(!transition.apply_success);
@@ -1388,7 +1540,14 @@ mod tests {
             }
             other => panic!("expected ManualRetry, got {other:?}"),
         }
-        assert_eq!(page.open_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(page.flow_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *page.flow_mode.lock().unwrap(),
+            Some(VerifyFlowMode::Captcha {
+                probe_path_query: WRITE_CAPTCHA_PROBE_PATH_QUERY.to_string()
+            })
+        );
+        assert_eq!(page.open_calls.load(Ordering::SeqCst), 0);
         assert_eq!(page.eval_calls.load(Ordering::SeqCst), 0);
         let transition = verify_terminal_transition(VerifyKind::Captcha, &outcome);
         assert!(!transition.apply_success);
@@ -1417,7 +1576,9 @@ mod tests {
     #[test]
     fn open_verify_page_error_returns_message_without_resend() {
         let page = MockPage::new()
-            .with_open_error(WebPageError::Unavailable("verify window failed".into()))
+            .with_flow(Err(WebPageError::Unavailable(
+                "verify window failed".into(),
+            )))
             .with_eval(Ok(ok_reply_raw()));
         let gate = WriteGate::new();
         let req = request(VerifyKind::Passport, like_pending());
@@ -1426,7 +1587,8 @@ mod tests {
             VerifyOutcome::Message(msg) => assert_eq!(msg, "验证未完成：请重试"),
             other => panic!("expected Message, got {other:?}"),
         }
-        assert_eq!(page.open_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(page.flow_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(page.open_calls.load(Ordering::SeqCst), 0);
         assert_eq!(page.eval_calls.load(Ordering::SeqCst), 0);
         let transition = verify_terminal_transition(VerifyKind::Passport, &outcome);
         assert!(!transition.apply_success);
@@ -1446,7 +1608,8 @@ mod tests {
             VerifyOutcome::Message(msg) => assert_eq!(msg, "验证已取消"),
             other => panic!("expected Message(验证已取消), got {other:?}"),
         }
-        assert_eq!(page.open_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(page.flow_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(page.open_calls.load(Ordering::SeqCst), 0);
         assert_eq!(page.eval_calls.load(Ordering::SeqCst), 0);
     }
 
@@ -1569,6 +1732,7 @@ mod tests {
         page_get_targets: RefCell<Vec<String>>,
         verify_required: Cell<usize>,
         open_verify: RefCell<VecDeque<Result<(), String>>>,
+        open_probes: RefCell<Vec<String>>,
         open_calls: Cell<usize>,
         sync_calls: Cell<usize>,
         cancelled: Cell<bool>,
@@ -1584,6 +1748,7 @@ mod tests {
                 page_get_targets: RefCell::new(Vec::new()),
                 verify_required: Cell::new(0),
                 open_verify: RefCell::new(VecDeque::new()),
+                open_probes: RefCell::new(Vec::new()),
                 open_calls: Cell::new(0),
                 sync_calls: Cell::new(0),
                 cancelled: Cell::new(false),
@@ -1626,8 +1791,9 @@ mod tests {
                     req_m.verify_required.set(req_m.verify_required.get() + 1);
                     Ok(())
                 },
-                move || {
+                move |probe: &str| {
                     open_m.open_calls.set(open_m.open_calls.get() + 1);
+                    open_m.open_probes.borrow_mut().push(probe.to_string());
                     open_m
                         .open_verify
                         .borrow_mut()
@@ -1698,6 +1864,11 @@ mod tests {
             assert_eq!(m.direct_calls.get(), 1);
             assert_eq!(m.verify_required.get(), 1);
             assert_eq!(m.open_calls.get(), 1);
+            assert_eq!(
+                m.open_probes.borrow().as_slice(),
+                &["/aweme/v1/web/comment/list/?device_platform=webapp&aid=6383&channel=channel_pc_web&aweme_id=1".to_string()],
+                "captcha flow must probe the exact blocked read path+query"
+            );
             assert_eq!(m.page_get_calls.get(), 1);
             assert_eq!(
                 m.sync_calls.get(),
@@ -1736,6 +1907,10 @@ mod tests {
         assert_eq!(m.direct_calls.get(), 0);
         assert_eq!(m.verify_required.get(), 1);
         assert_eq!(m.open_calls.get(), 1);
+        assert_eq!(
+            m.open_probes.borrow().as_slice(),
+            &["/aweme/v1/web/comment/list/?device_platform=webapp&aid=6383&channel=channel_pc_web&aweme_id=1".to_string()]
+        );
         assert_eq!(m.page_get_calls.get(), 2, "initial + one retry only");
         assert_eq!(m.sync_calls.get(), 2);
     }
@@ -1786,7 +1961,7 @@ mod tests {
             || Err(ApiError::Verify { path: "/x".into() }),
             |_, _| Ok(b"unused".to_vec()),
             || Err("账号已切换，操作已取消".to_string()),
-            || {
+            |_| {
                 opened.set(opened.get() + 1);
                 Ok(())
             },

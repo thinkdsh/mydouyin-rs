@@ -266,8 +266,16 @@ pub fn filter_mentions_for_text(text: &str, mentions: &[PublishMention]) -> Vec<
     out
 }
 
-/// 文本中是否存在完整提及 token（token 后为文本结尾或空白，避免 `@小` 命中 `@小明`）。
+/// 文本中是否出现 `@昵称` token（与后端一致：只要求子串出现，不要求空白/结尾边界；
+/// 重叠与最长昵称优先由 `api::comment::encode_text_extra` 统一处理，如 `@小明，你好`
+/// 仍算命中 `@小明`）。
 pub fn text_has_mention_token(text: &str, token: &str) -> bool {
+    !token.is_empty() && text.contains(token)
+}
+
+/// 插入新提及时的去重判定：`token` 后必须是文本结尾或空白（避免已有 `@小明` 时误判
+/// 已插入 `@小`；仅影响 append/prepend，不影响过滤保留语义）。
+fn has_standalone_mention(text: &str, token: &str) -> bool {
     if token.is_empty() {
         return false;
     }
@@ -275,8 +283,6 @@ pub fn text_has_mention_token(text: &str, token: &str) -> bool {
     while let Some(rel) = text[from..].find(token) {
         let start = from + rel;
         let end = start + token.len();
-        // 与 `api::comment::encode_text_extra` 一致：只要求匹配结束在完整字符边界/词边界
-        // （避免 `@小` 命中 `@小明`），不要求 `@` 前有空白。
         let boundary_after = text.is_char_boundary(end)
             && (end == text.len()
                 || text[end..]
@@ -321,7 +327,7 @@ pub fn append_mention(text: &mut String, nickname: &str) {
         return;
     }
     let token = format!("@{nickname}");
-    if text_has_mention_token(text, &token) {
+    if has_standalone_mention(text, &token) {
         return;
     }
     if !text.is_empty() && !text.ends_with(char::is_whitespace) {
@@ -338,7 +344,7 @@ pub fn prepend_mention(text: &mut String, nickname: &str) {
         return;
     }
     let token = format!("@{nickname}");
-    if text_has_mention_token(text, &token) {
+    if has_standalone_mention(text, &token) {
         return;
     }
     let rest = text.trim_start_matches(char::is_whitespace).to_string();
@@ -518,7 +524,19 @@ impl CommentsPanel {
     /// 面板已打开时再次进入（“刷新”按钮）视为显式重试：清除失败/被淘汰的图片状态，
     /// 下一帧对当前可见 URL 各重新请求一次。
     pub fn begin_open(&mut self) {
+        self.begin_open_for_video(None);
+    }
+
+    /// 打开面板并同步当前视频：切换视频后清掉旧 `video_id` 与草稿，避免首帧显示/发送
+    /// 旧视频的残留内容。
+    pub fn begin_open_for_video(&mut self, video_id: Option<&str>) {
         let was_open = self.open;
+        if let Some(vid) = video_id.map(str::trim).filter(|v| !v.is_empty()) {
+            if !self.video_id.is_empty() && self.video_id != vid {
+                self.video_id = vid.to_string();
+                self.composer.reset_draft();
+            }
+        }
         self.open = true;
         self.comments.clear();
         self.replies.clear();
@@ -1709,18 +1727,30 @@ mod tests {
 
     #[test]
     fn mention_filtering_token_boundaries_and_append() {
-        // 文本边界：`@小` 不命中 `@小明`。
-        assert!(!text_has_mention_token("@小明", "@小"));
+        // 与后端一致：token 子串出现即命中（不要求空白/结尾边界；`@小明，你好` 命中）。
+        assert!(text_has_mention_token("@小明", "@小"));
         assert!(text_has_mention_token("@小明", "@小明"));
         assert!(text_has_mention_token("你好 @小 呀", "@小"));
-        assert!(!text_has_mention_token("你好@小呀", "@小"));
+        assert!(text_has_mention_token("你好@小呀", "@小"));
         assert!(text_has_mention_token("你好@小明", "@小明"));
+        assert!(text_has_mention_token("@小明，你好", "@小明"));
+        assert!(!text_has_mention_token("没有提及", "@小明"));
+        assert!(!text_has_mention_token("x", ""));
 
         let mentions = vec![
             mention("小", "sec-short"),
             mention("小明", "sec-ming"),
             mention("已删", "sec-del"),
         ];
+        // 子串匹配会同时保留 `@小` 与 `@小明`（后端按最长昵称/不重叠解析）。
+        let filtered = filter_mentions_for_text("@小明，你好", &mentions);
+        assert_eq!(
+            filtered
+                .iter()
+                .map(|m| m.nickname.as_str())
+                .collect::<Vec<_>>(),
+            vec!["小", "小明"]
+        );
         let filtered = filter_mentions_for_text("你好 @小明 和 @小", &mentions);
         assert_eq!(
             filtered
@@ -1729,10 +1759,13 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["小", "小明"]
         );
-        // 孤儿提及被丢弃。
-        assert!(filter_mentions_for_text("只有 @小明", &mentions)
-            .iter()
-            .all(|m| m.nickname == "小明"));
+        // 孤儿提及被丢弃；重复出现只保留一条。
+        let only = filter_mentions_for_text("只有 @小明,@小明", &mentions);
+        assert_eq!(
+            only.iter().map(|m| m.nickname.as_str()).collect::<Vec<_>>(),
+            vec!["小", "小明"]
+        );
+        assert!(filter_mentions_for_text("没有提及", &mentions).is_empty());
 
         // 追加 @ 昵称：空文本/无空白/已有完整 token 去重。
         let mut text = String::new();
@@ -1756,6 +1789,32 @@ mod tests {
         assert_eq!(list.len(), 2);
         assert_eq!(list[0].user_id, "");
         assert_eq!(list[0].sec_uid, "s1");
+    }
+
+    #[test]
+    fn begin_open_for_video_clears_stale_video_and_draft_on_switch() {
+        let mut panel = CommentsPanel::new();
+        panel.video_id = "v1".into();
+        panel.comments.push(comment("c1", false, 0));
+        panel.composer.text = "old draft".into();
+        panel.composer.reply_target = Some(ReplyTarget {
+            comment_id: "c1".into(),
+            reply_to_reply_id: None,
+            nickname: "甲".into(),
+            sec_uid: "s".into(),
+        });
+        // 同一视频重开：保留草稿，只清空列表。
+        panel.begin_open_for_video(Some("v1"));
+        assert_eq!(panel.video_id, "v1");
+        assert_eq!(panel.composer.text, "old draft");
+        assert!(panel.comments.is_empty());
+        // 切到新视频：同步新 video_id 并清掉旧草稿/回复目标。
+        panel.begin_open_for_video(Some(" v2 "));
+        assert_eq!(panel.video_id, "v2");
+        assert!(panel.composer.text.is_empty());
+        assert!(panel.composer.reply_target.is_none());
+        panel.begin_open_for_video(None);
+        assert!(panel.open);
     }
 
     #[test]

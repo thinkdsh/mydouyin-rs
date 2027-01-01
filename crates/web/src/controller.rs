@@ -90,6 +90,8 @@ impl From<std::io::Error> for WebError {
 
 /// Cookie 读取/写入使用的抖音源。
 const DOUYIN_ORIGIN: &str = "https://www.douyin.com";
+/// 写宿主源（用于清理旧的 host-only 登录副本）。
+const WRITE_HOST_ORIGIN: &str = "https://www-hj.douyin.com";
 
 thread_local! {
     /// 当前线程内按 `user_data_dir` 缓存的 WebView2 环境。
@@ -180,6 +182,30 @@ fn collect_cookies(
     )?;
     rx.recv()
         .map_err(|_| WebError::WebView2(webview2_com::Error::SendError))
+}
+
+/// 带域信息的 WebView2 Cookie（用于写宿主 Cookie 迁移；手写 Debug 脱敏值）。
+#[derive(Clone, PartialEq)]
+pub struct WebCookie {
+    pub name: String,
+    pub value: String,
+    pub domain: String,
+    pub path: String,
+    /// Unix 秒；`<= 0` 表示会话 Cookie。
+    pub expires: f64,
+    pub secure: bool,
+    pub http_only: bool,
+}
+
+impl std::fmt::Debug for WebCookie {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WebCookie")
+            .field("name", &self.name)
+            .field("value_len", &self.value.len())
+            .field("domain", &self.domain)
+            .field("path", &self.path)
+            .finish()
+    }
 }
 
 /// WebView2 宿主：持有控制器与 WebView 实例（必须在 UI 线程上使用）。
@@ -292,6 +318,60 @@ impl WebHost {
         Ok(unsafe { webview2.CookieManager()? })
     }
 
+    /// 读取发送到指定 URI 的 Cookie 及域/路径/过期/属性（不打印值）。
+    pub fn cookies_for(&self, uri: &str) -> Result<Vec<WebCookie>, WebError> {
+        let manager = self.cookie_manager()?;
+        let cookies = collect_cookies(&manager, uri)?;
+        let mut out = Vec::with_capacity(cookies.len());
+        for cookie in cookies {
+            let mut name = windows::core::PWSTR::null();
+            let mut value = windows::core::PWSTR::null();
+            let mut domain = windows::core::PWSTR::null();
+            let mut path = windows::core::PWSTR::null();
+            let mut expires = 0.0f64;
+            let mut http_only = windows::core::BOOL(0);
+            let mut secure = windows::core::BOOL(0);
+            unsafe {
+                cookie.Name(&mut name)?;
+                cookie.Value(&mut value)?;
+                cookie.Domain(&mut domain)?;
+                cookie.Path(&mut path)?;
+                cookie.Expires(&mut expires)?;
+                cookie.IsHttpOnly(&mut http_only)?;
+                cookie.IsSecure(&mut secure)?;
+            }
+            out.push(WebCookie {
+                name: take_pwstr(name),
+                value: take_pwstr(value),
+                domain: take_pwstr(domain),
+                path: take_pwstr(path),
+                expires,
+                secure: secure.as_bool(),
+                http_only: http_only.as_bool(),
+            });
+        }
+        Ok(out)
+    }
+
+    /// 新建并写入一条 Cookie（不删除其它同名 Cookie；调用方负责域/路径与冲突判定）。
+    pub fn add_cookie(&self, cookie: &WebCookie) -> Result<(), WebError> {
+        let manager = self.cookie_manager()?;
+        let name = HSTRING::from(cookie.name.as_str());
+        let value = HSTRING::from(cookie.value.as_str());
+        let domain = HSTRING::from(cookie.domain.as_str());
+        let path = HSTRING::from(cookie.path.as_str());
+        let new_cookie = unsafe { manager.CreateCookie(&name, &value, &domain, &path)? };
+        unsafe {
+            new_cookie.SetIsSecure(cookie.secure)?;
+            new_cookie.SetIsHttpOnly(cookie.http_only)?;
+            if cookie.expires > 0.0 && cookie.expires.is_finite() {
+                let _ = new_cookie.SetExpires(cookie.expires);
+            }
+            manager.AddOrUpdateCookie(&new_cookie)?;
+        }
+        Ok(())
+    }
+
     /// 读取 `https://www.douyin.com` 的 Cookie（名称与值）。
     pub fn cookies(&self) -> Result<Vec<(String, String)>, WebError> {
         let manager = self.cookie_manager()?;
@@ -341,6 +421,27 @@ impl WebHost {
             }
             let name = take_pwstr(name);
             if wanted.contains(name.as_str()) {
+                unsafe {
+                    manager.DeleteCookie(&cookie)?;
+                }
+            }
+        }
+        // 2b. 清理写宿主（www-hj.douyin.com）上旧的 host-only 登录副本，避免账号更新/续期
+        // 后残留旧 sessionid 与共享域新值冲突（写宿主副本由 prepare_write 按需重建）。
+        for cookie in collect_cookies(&manager, WRITE_HOST_ORIGIN)? {
+            let mut name = windows::core::PWSTR::null();
+            let mut domain = windows::core::PWSTR::null();
+            unsafe {
+                cookie.Name(&mut name)?;
+                cookie.Domain(&mut domain)?;
+            }
+            let name = take_pwstr(name);
+            let domain = take_pwstr(domain);
+            let is_write_host_only = domain
+                .trim_start_matches('.')
+                .eq_ignore_ascii_case("www-hj.douyin.com")
+                && !domain.starts_with('.');
+            if is_write_host_only && wanted.contains(name.as_str()) {
                 unsafe {
                     manager.DeleteCookie(&cookie)?;
                 }

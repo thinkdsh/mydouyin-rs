@@ -1,6 +1,6 @@
 # mydouyin-rs 性能实测（PERFORMANCE）
 
-- 最近更新：2027-01-02（M2 收口，Task 10；补充 M2 Task 9 异步打开后的冒烟/冷切换观察与 M1 遗留修复状态）
+- 最近更新：2027-01-02（M2 收口 Task 10 + M2 终审修复轮；补充 M2 Task 9 异步打开后的冒烟/冷切换观察、M1 遗留修复状态与强制 1080P/关闭预取 soak 的精确配置流程）
 - 说明：本文件只记录**本机真实执行**得到的数值；未执行的测量项一律标注 `待执行`/`待人工确认`，不填估算值。详细日志与命令证据见 `docs/spikes/m1-report.md`、`docs/spikes/m1-perf.md`、`docs/spikes/m2-report.md`。
 
 ## 1. 参考机与构建环境
@@ -36,7 +36,7 @@
 
 - `bench_decode` 只测“MF 硬解 → DXGI 回读 → NV12→RGBA 转换”并含进程内回环代理下载，不启动音频线程与 egui 窗口，因此 CPU/工作集不含 UI 渲染与音频。
 - `m1_soak` 运行 `CoreHandle`（core 编排 + 预热 Player + 当前 Player + 回环代理 + 音频线程）但不创建 egui 窗口，素材为推荐流默认“智能”档（1 分钟与 30 分钟均为 720P/540P），不是 UI 播放态也不是强制 1080p。
-- 因此“1080p + 音频 + 完整 UI 渲染”的端到端 CPU/内存指标仍待人工实测或后续给 soak 增加 `--quality 1080P` 后强制 1080P 长跑，本表未将其写成达标。
+- 因此“1080p + 音频 + 完整 UI 渲染”的端到端 CPU/内存指标仍待人工实测。`m1_soak` **没有 `--quality` 参数**，强制 1080P 长跑需先在同一 `--config-dir` 写 `settings.json`（`{"quality":"1080P"}`，与 UI 共用设置），下文 §3/§4 给出精确命令；本表未将其写成达标。
 - 所用 1080p 测试地址来自 feed 响应的 `normal_1080_0` 档（Task 1 起即如此），完整签名查询串未写入仓库/日志。
 
 ### 2.2 M1 遗留修复状态（M2 Task 9，commit `3d02e15` + `376ef8e`）
@@ -88,11 +88,19 @@ rm -rf "$TEMP/mydouyin-m2-soak-smoke" && mkdir -p "$TEMP/mydouyin-m2-soak-smoke"
 
 # Task 9 冷切换补充冒烟（prefetch=false，全新配置目录，27s，--switch-secs 8；2027-01-02）
 rm -rf "$TEMP/mydouyin-m2-cold-switch" && mkdir -p "$TEMP/mydouyin-m2-cold-switch"
-# 在配置中关闭预取后运行：
+# m1_soak 与 UI 共用 --config-dir/settings.json；先写入关闭预取（无需改代码/无命令行开关）
+printf '{"prefetch":false}' > "$TEMP/mydouyin-m2-cold-switch/settings.json"
 ./target/release/examples/m1_soak.exe --config-dir "$TEMP/mydouyin-m2-cold-switch" \
   --minutes 1 --switch-secs 8
-# 实测（Task 9 报告）：elapsed_s=27.0 frames=603 switches=4 errors=0 result=PASS；
+# 实测（Task 9 报告，stopped at 27s）：elapsed_s=27.0 frames=603 switches=4 errors=0 result=PASS；
 #   冷切换 switch_ms=1024~1301 warm=false first_frame_ms=529~621
+
+# 强制 1080P 30 分钟长跑（m1_soak 没有 --quality：先写同目录 settings.json）
+rm -rf "$TEMP/mydouyin-m2-soak-1080p" && mkdir -p "$TEMP/mydouyin-m2-soak-1080p"
+printf '{"quality":"1080P"}' > "$TEMP/mydouyin-m2-soak-1080p/settings.json"
+./target/release/examples/m1_soak.exe --config-dir "$TEMP/mydouyin-m2-soak-1080p" \
+  --minutes 30 --log "$TEMP/m2_soak_1080p.log"
+# 期望 result=PASS 且 video_started 行 quality=1080P（素材无 1080P 档时会回落，需如实记录实际档位）
 ```
 
 ## 4. 待人工确认清单（未验证项，不写成通过）
@@ -100,7 +108,7 @@ rm -rf "$TEMP/mydouyin-m2-cold-switch" && mkdir -p "$TEMP/mydouyin-m2-cold-switc
 1. **冷启动 ≤ 2.0s**：双击 `target/release/mydouyin-rs.exe`（或 `cargo run --release -p mydouyin-app`）同时秒表计时到窗口可操作（点击/空白键有响应）为止；重复 3 次取中位数。
 2. **空闲内存 ≤ 150 MB**：启动后暂停播放（Space），在任务管理器/`Get-Process mydouyin-rs | Select-Object WorkingSet64` 记录工作集；M1 当前启动即自动播放，暂停态采样由人工执行。
 3. **UI 播放态 1080p CPU 与工作集**：设置清晰度偏好 `1080P`，任务管理器观察平均 CPU 与内存峰值（与上表 `bench_decode`/`m1_soak` 口径区分）。
-4. **未预取切视频首帧**：设置面板关闭“预取”，连续点“下一条”，感受/记录首帧延迟（或查看 stderr `switch_ms=... warm=false first_frame_ms=...`）。M2 Task 9 短冒烟观测到 `first_frame_ms=529~621ms`（n=4）但样本有限，仍需按此人工复测确认。
-5. **30 分钟连续刷流稳定性**：已由 controller 执行完成并 PASS（statistics 见 §2 与 `docs/spikes/m1-report.md` §7.1b）；仍待人工补测 **强制 1080P（设置清晰度偏好 1080P）30 分钟**。
+4. **未预取切视频首帧**：设置面板关闭“预取”（或如 §3 在配置目录写 `settings.json` `{"prefetch":false}` 后跑 `m1_soak --switch-secs 8`），连续点“下一条”，感受/记录首帧延迟（或查看 stderr `switch_ms=... warm=false first_frame_ms=...`）。M2 Task 9 短冒烟观测到 `first_frame_ms=529~621ms`（n=4）但样本有限，仍需按此人工复测确认。
+5. **30 分钟连续刷流稳定性**：已由 controller 执行完成并 PASS（statistics 见 §2 与 `docs/spikes/m1-report.md` §7.1b）；仍待人工补测 **强制 1080P 30 分钟**：`m1_soak` 无 `--quality`，按 §3 在全新 `--config-dir` 写 `settings.json` `{"quality":"1080P"}` 后运行 `--minutes 30`（UI 同样读取该目录 settings.json）。
 6. **完整 UI 交互验收**（有声、点击控件、全屏/小窗、历史续播跨重启等）见 `docs/spikes/m1-report.md` §8 的 `待人工确认` 清单。
-7. **M2 新增待人工确认项**（真实账号写操作、Cookie 导入/多账号、重启保持登录、验证流程、抓包确认、Cookie 同步等）见 `docs/spikes/m2-report.md` §7；其中 UI 播放态 1080p CPU/内存与强制 1080P 长跑仍列本文件待确认，M2 改动未提供这些指标的实测数据。
+7. **M2 新增待人工确认项**（真实账号写操作、Cookie 导入/多账号、重启保持登录、验证流程、抓包确认、Cookie 同步等）见 `docs/spikes/m2-report.md` §7；其中 UI 播放态 1080p CPU/内存与强制 1080P 长跑仍列本文件待确认，M2 改动（含终审修复轮的验证抓取/写宿主修复）未改变播放性能路径，也未提供这些指标的实测数据。

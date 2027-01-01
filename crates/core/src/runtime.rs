@@ -34,7 +34,9 @@ use mydouyin_api::upload::{
 pub use mydouyin_api::upload::{
     probe_image, ImageMeta, MAX_COMMENT_IMAGE_BYTES, MSG_IMAGE_EMPTY, MSG_IMAGE_TOO_LARGE,
 };
-use mydouyin_api::web::{WebPage, WebPageError, WritePriority, WriteReply, WriteRequest};
+use mydouyin_api::web::{
+    VerifyFlowMode, WebPage, WebPageError, WritePriority, WriteReply, WriteRequest,
+};
 use mydouyin_api::write_ops::{
     collect_request, comment_digg_request, follow_request, like_request,
 };
@@ -60,6 +62,7 @@ use crate::verify::{
     verify_hint, verify_terminal_transition, write_failure_message, CookieSnapshot, ReadPurpose,
     VerificationRequest, VerifyKind, VerifyOutcome, MSG_READ_CANCELLED, MSG_VERIFY_INCOMPLETE,
     MSG_VERIFY_TIMEOUT, ON_PAGE_WINDOW, RESEND_TIMEOUT, VERIFY_PAGE_TIMEOUT,
+    WRITE_CAPTCHA_PROBE_PATH_QUERY,
 };
 pub use crate::verify::{CommentDraft, ImageAttachment, InteractionSnapshot, WriteContext};
 use crate::write::{
@@ -141,7 +144,7 @@ const DRAIN_WAIT_TIMEOUT: Duration = Duration::from_secs(20);
 /// 退出时等待后台关闭宿主的上限（不在 core 线程调用 page.close）。
 const SHUTDOWN_DRAIN_WAIT: Duration = Duration::from_secs(5);
 /// 读取触发的验证窗口已关闭、正在重试读取的中性提示（不宣称验证完成）。
-const MSG_VERIFY_WINDOW_CLOSED: &str = "验证窗口已关闭，正在重试";
+const MSG_VERIFY_PASSED_RETRYING: &str = "验证已通过，正在重试";
 /// 读取触发验证的挂起超时（验证窗口 180s + 窗口清理/事件回传余量 30s），
 /// 超过后清理 pending_verify，避免读取线程异常导致写入/读取永久被拒。
 const READ_VERIFY_EXPIRY: Duration = Duration::from_secs(210);
@@ -1595,6 +1598,16 @@ impl PageRegistry {
         self.pages.remove(session)
     }
 
+    /// 该关闭 token 是否已可安全清理 `user_data_dir`：没有其它关闭 token 且没有在途创建。
+    fn cleanup_ready(&mut self, session: &str, token: u64) -> bool {
+        match self.draining.get(session) {
+            None => true,
+            Some(tokens) => {
+                tokens.len() == 1 && tokens.contains(&token) && self.opening_count(session) == 0
+            }
+        }
+    }
+
     /// 标记某个关闭 token 已完成；仅当无其它关闭 token 且无在途创建时结束 draining。
     fn finish_close(&mut self, session: &str, token: u64) -> bool {
         let Some(tokens) = self.draining.get_mut(session) else {
@@ -1929,6 +1942,7 @@ fn run_comment_publish(
 /// 使用 RAII 守卫：即使关闭过程 panic，也会按 token 清除 draining 并通知 core。
 fn run_page_close(
     page: Option<Arc<WritePageHost>>,
+    remove_dir: Option<PathBuf>,
     registry: Arc<Mutex<PageRegistry>>,
     session: String,
     token: u64,
@@ -1953,14 +1967,46 @@ fn run_page_close(
         }
     }
     let _guard = FinishGuard {
-        registry,
-        session,
+        registry: registry.clone(),
+        session: session.clone(),
         token,
         tx,
     };
     if let Some(page) = page {
         page.close_and_join();
         drop(page);
+    }
+    if let Some(dir) = remove_dir {
+        // 等待其它关闭 token / 在途创建全部排空后再删除 WebView2 目录，避免删除仍被
+        // 占用的 profile 文件导致残留或误删正在创建的宿主；超时则放弃删除避免破坏运行中宿主。
+        if wait_cleanup_ready(&registry, &session, token, DRAIN_WAIT_TIMEOUT) {
+            let _ = std::fs::remove_dir_all(&dir);
+        } else {
+            eprintln!("webview dir cleanup skipped: session still draining");
+        }
+    }
+}
+
+/// 等待指定关闭 token 成为唯一未完成的清理（其它关闭/在途创建均已结束）。
+fn wait_cleanup_ready(
+    registry: &Arc<Mutex<PageRegistry>>,
+    session: &str,
+    token: u64,
+    timeout: Duration,
+) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let ready = {
+            let mut reg = registry.lock().unwrap_or_else(|e| e.into_inner());
+            reg.cleanup_ready(session, token)
+        };
+        if ready {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -2491,6 +2537,17 @@ impl CoreState {
     /// 即使当前没有缓存页面也会为该会话进入 draining：防止关闭返回后，之前已提交但尚未
     /// 开始创建页面的后台写/读线程又为同一 `user_data_dir` 创建第二个 WebView2 环境。
     fn close_page(&mut self, session: &str) {
+        self.close_page_impl(session, None);
+    }
+
+    /// 关闭并排空会话页面宿主，然后在同一后台关闭线程中删除其 WebView2 数据目录
+    /// （账号删除/退出/去重替换时使用；必须先 close_and_join 再删目录）。
+    fn close_page_and_remove(&mut self, session: &str) {
+        let dir = self.account_store.webview_dir(session).ok();
+        self.close_page_impl(session, dir);
+    }
+
+    fn close_page_impl(&mut self, session: &str, remove_dir: Option<PathBuf>) {
         let token = next_drain_token();
         let page = {
             let mut reg = self.page_registry.lock().unwrap_or_else(|e| e.into_inner());
@@ -2504,12 +2561,19 @@ impl CoreState {
             .name("mydouyin-page-close".to_string())
             .spawn(move || {
                 // 可能等待可见验证窗口结束/超时（最长 180s），因此必须在后台线程执行。
-                run_page_close(page_for_spawn, registry, session_owned, token, tx);
+                run_page_close(
+                    page_for_spawn,
+                    remove_dir,
+                    registry,
+                    session_owned,
+                    token,
+                    tx,
+                );
             });
         if spawned.is_err() {
             // 极端资源不足：无法创建后台关闭线程。发送 Close 后泄漏宿主 Arc，避免在 core
             // 线程 Join/等待阻塞；STA 线程收到 Close 后自行销毁 WebView2 并退出。
-            // 仍在途的创建者会看到 draining 并自行关闭新宿主。
+            // 仍在途的创建者会看到 draining 并自行关闭新宿主。目录清理失败不阻塞核心。
             if let Some(page) = page {
                 page.request_close_no_wait();
                 std::mem::forget(page);
@@ -2784,7 +2848,7 @@ impl CoreState {
                         }
                     }
                 };
-                let open_verify = || -> Result<(), String> {
+                let open_verify = |probe_path_query: &str| -> Result<(), String> {
                     let token = *verify_token.borrow();
                     let page = match fetch_page() {
                         Ok(page) => page,
@@ -2809,29 +2873,37 @@ impl CoreState {
                         });
                         return Err(MSG_READ_CANCELLED.to_string());
                     }
-                    let res = page.open_verify_page(None, VERIFY_PAGE_TIMEOUT);
-                    let cancelled = is_cancelled();
-                    let ok = res.is_ok() && !cancelled;
-                    let message = match &res {
-                        Ok(()) => None,
-                        Err(WebPageError::Timeout) => Some(MSG_VERIFY_TIMEOUT.to_string()),
-                        Err(_) => Some(MSG_VERIFY_INCOMPLETE.to_string()),
+                    let mode = VerifyFlowMode::Captcha {
+                        probe_path_query: probe_path_query.to_string(),
                     };
+                    let res = page.run_verify_flow(&mode, VERIFY_PAGE_TIMEOUT);
+                    let cancelled = is_cancelled();
+                    let (passed, message) = match &res {
+                        Ok(flow) if flow.passed => (true, None),
+                        Ok(flow) => (
+                            false,
+                            Some(
+                                flow.message
+                                    .clone()
+                                    .unwrap_or_else(|| MSG_VERIFY_INCOMPLETE.to_string()),
+                            ),
+                        ),
+                        Err(WebPageError::Timeout) => (false, Some(MSG_VERIFY_TIMEOUT.to_string())),
+                        Err(_) => (false, Some(MSG_VERIFY_INCOMPLETE.to_string())),
+                    };
+                    let ok = passed && !cancelled;
                     let _ = tx.send(InternalEvent::ReadVerifyFinished {
                         session: session.clone(),
                         generation,
                         token,
                         ok,
-                        message,
+                        message: message.clone(),
                     });
-                    if res.is_err() {
-                        return Err(match res {
-                            Err(WebPageError::Timeout) => MSG_VERIFY_TIMEOUT.to_string(),
-                            _ => MSG_VERIFY_INCOMPLETE.to_string(),
-                        });
-                    }
                     if cancelled {
                         return Err(MSG_READ_CANCELLED.to_string());
+                    }
+                    if !passed {
+                        return Err(message.unwrap_or_else(|| MSG_VERIFY_INCOMPLETE.to_string()));
                     }
                     Ok(())
                 };
@@ -3135,6 +3207,11 @@ impl CoreState {
             scene,
             decision,
             url,
+            probe_path_query: if kind == VerifyKind::Captcha {
+                WRITE_CAPTCHA_PROBE_PATH_QUERY.to_string()
+            } else {
+                String::new()
+            },
             pending,
         };
         let generation = self.account_generation;
@@ -3380,11 +3457,11 @@ impl CoreState {
             return;
         }
         if ok {
-            // 窗口被用户关闭只代表可能完成验证；页内读取窗口延后到重试 page_get 成功
-            // （`handle_read_done(verified=true, Ok)`）再开启，避免把超时/未通过当成功。
+            // 可见验证流程已返回 passed=true；页内读取窗口仍延后到重试 page_get 成功
+            // （`handle_read_done(verified=true, Ok)`）再开启，避免把失败重试当成功。
             let _ = self.evt_tx.send(CoreEvent::VerifyState {
                 active: false,
-                message: Some(MSG_VERIFY_WINDOW_CLOSED.to_string()),
+                message: Some(MSG_VERIFY_PASSED_RETRYING.to_string()),
             });
         } else {
             let _ = self.evt_tx.send(CoreEvent::VerifyState {
@@ -3949,7 +4026,22 @@ impl CoreState {
         });
     }
 
-    /// 当前是否具备弹幕读取资格（已登录/无待完成验证/非登录中/会话未 draining）。
+    /// 账号切换/删除/退出时清理弹幕缓存与已请求窗口记录，避免旧账号弹幕残留。
+    fn clear_danmaku_on_account_change(&mut self) {
+        let video_id = if !self.danmaku_video_id.is_empty() {
+            self.danmaku_video_id.clone()
+        } else {
+            self.current_video_id().unwrap_or_default()
+        };
+        if video_id.is_empty() {
+            self.danmaku_cache.clear();
+            self.danmaku_requested.clear();
+        } else {
+            self.clear_danmaku(&video_id);
+        }
+    }
+
+    /// 当前是否具备弹幕读取资格（已登录/待完成验证/非登录中/会话未 draining）。
     fn danmaku_can_fetch(&self) -> bool {
         let session = &self.accounts.current;
         if session.is_empty() || self.accounts.index_of(session).is_none() {
@@ -4406,6 +4498,7 @@ impl CoreState {
                 // 线程在 draining 清除后创建页面时也已看到代次变化并自行清理。
                 self.cancel_pending_verification();
                 self.bump_account_generation();
+                self.clear_danmaku_on_account_change();
                 self.close_page(&previous);
                 self.sync_stored_cookies_to_page(&self.accounts.current);
                 self.sync_logged_in_profile();
@@ -4444,7 +4537,10 @@ impl CoreState {
                 if effect.bump_generation {
                     self.bump_account_generation();
                 }
-                self.close_page(session);
+                if effect.changed_current {
+                    self.clear_danmaku_on_account_change();
+                }
+                self.close_page_and_remove(session);
                 self.sync_stored_cookies_to_page(&self.accounts.current);
                 self.sync_logged_in_profile();
                 self.refresh_cookie_snapshot();
@@ -4472,7 +4568,10 @@ impl CoreState {
                 self.accounts = updated;
                 self.cancel_pending_verification();
                 self.bump_account_generation();
-                self.close_page(&previous);
+                self.clear_danmaku_on_account_change();
+                if !previous.is_empty() {
+                    self.close_page_and_remove(&previous);
+                }
                 self.sync_stored_cookies_to_page(&self.accounts.current);
                 self.sync_logged_in_profile();
                 self.refresh_cookie_snapshot();
@@ -4513,11 +4612,14 @@ impl CoreState {
                 self.cancel_pending_verification();
                 // 先递增代次再关闭旧页面，避免过期后台任务在 draining 清除后新建旧宿主。
                 self.bump_account_generation();
-                if previous != session {
+                if previous != session && !dropped.contains(&previous) {
                     self.close_page(&previous);
                 }
                 for old in &dropped {
-                    self.close_page(old);
+                    self.close_page_and_remove(old);
+                }
+                if previous != session {
+                    self.clear_danmaku_on_account_change();
                 }
                 self.sync_stored_cookies_to_page(&session);
                 self.sync_logged_in_profile();
@@ -4707,7 +4809,10 @@ impl CoreState {
                 self.accounts = updated;
                 self.cancel_pending_verification();
                 self.bump_account_generation();
-                self.close_page(&previous);
+                self.clear_danmaku_on_account_change();
+                if !previous.is_empty() {
+                    self.close_page_and_remove(&previous);
+                }
                 self.sync_stored_cookies_to_page(&self.accounts.current);
                 self.sync_logged_in_profile();
                 self.refresh_cookie_snapshot();
@@ -6963,6 +7068,30 @@ mod tests {
     }
 
     #[test]
+    fn registry_cleanup_ready_waits_for_other_close_tokens_and_openings() {
+        let mut reg = PageRegistry::new();
+        reg.begin_close("s1", 1);
+        assert!(reg.cleanup_ready("s1", 1));
+        reg.begin_close("s1", 2);
+        // 另一个关闭 token 未完成时不安全删除目录。
+        assert!(!reg.cleanup_ready("s1", 1));
+        assert!(!reg.cleanup_ready("s1", 2));
+        assert!(!reg.finish_close("s1", 2));
+        assert!(reg.cleanup_ready("s1", 1));
+        // 在途创建未退出时仍不安全。
+        reg.begin_opening("s1");
+        assert!(!reg.cleanup_ready("s1", 1));
+        reg.finish_opening("s1");
+        assert!(reg.cleanup_ready("s1", 1));
+        // 未登记 draining（已排空）也视为安全（幂等）。
+        let mut reg2 = PageRegistry::new();
+        assert!(reg2.cleanup_ready("other", 9));
+        reg2.begin_close("other", 9);
+        assert!(reg2.finish_close("other", 9));
+        assert!(reg2.cleanup_ready("other", 9));
+    }
+
+    #[test]
     fn registry_login_reservation_blocks_creation_but_not_drain_wait() {
         let mut reg = PageRegistry::new();
         reg.reserve("s1");
@@ -7034,6 +7163,7 @@ mod tests {
                 scene: String::new(),
                 decision: String::new(),
                 url: None,
+                probe_path_query: WRITE_CAPTCHA_PROBE_PATH_QUERY.to_string(),
                 pending: PendingWrite {
                     request: WriteRequest::form(
                         "/x",
@@ -7058,7 +7188,7 @@ mod tests {
         assert!(!read_done_extends_window(true, false));
         assert!(!read_done_extends_window(false, false));
         assert!(read_done_extends_window(true, true));
-        assert_eq!(MSG_VERIFY_WINDOW_CLOSED, "验证窗口已关闭，正在重试");
+        assert_eq!(MSG_VERIFY_PASSED_RETRYING, "验证已通过，正在重试");
     }
 
     #[test]
@@ -7981,7 +8111,10 @@ mod tests {
                 uid: "42".into(),
             }
         );
-        assert_eq!(request.endpoint, "/aweme/v1/web/danmaku/post_v2/");
+        assert_eq!(
+            request.endpoint,
+            "https://www-hj.douyin.com/aweme/v1/web/danmaku/post_v2/"
+        );
         assert_eq!(request.kind, WriteKind::Danmaku);
         assert_eq!(request.tries, 3);
         assert_eq!(request.body, "");

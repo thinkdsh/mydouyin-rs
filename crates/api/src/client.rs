@@ -163,6 +163,8 @@ impl DouyinClient {
         self.call("GET", path, extra, "")
     }
 
+    /// 只读请求：直连客户端仅允许 GET，结构上禁止带 Cookie 发写请求（所有写操作必须经
+    /// WebView2 签名页 `WebPage::eval_js`，参考 PRD §5.2 / FR-INT-02）。
     pub fn call(
         &mut self,
         method: &str,
@@ -170,21 +172,15 @@ impl DouyinClient {
         extra: &str,
         body: &str,
     ) -> Result<Vec<u8>, ApiError> {
+        if !method.eq_ignore_ascii_case("GET") {
+            return Err(ApiError::Other(
+                "直连客户端为只读：写操作必须经签名页执行".to_string(),
+            ));
+        }
         self.ensure_anonymous()?;
         let q = build_signed_query(extra, &self.cookies, &mut self.signer, body);
         let url = format!("https://www.douyin.com{path}?{q}");
-        let mut req = match method {
-            "GET" => self.http.get(&url),
-            "POST" => self
-                .http
-                .post(&url)
-                .header(
-                    "Content-Type",
-                    "application/x-www-form-urlencoded; charset=UTF-8",
-                )
-                .body(body.to_string()),
-            other => return Err(ApiError::Other(format!("unsupported method {other}"))),
-        };
+        let mut req = self.http.get(&url);
         req = req
             .header("User-Agent", UA)
             .header("Referer", "https://www.douyin.com/");
@@ -290,6 +286,26 @@ mod tests {
         );
         assert!(q.contains("verifyFp=verify_one&fp=verify_one"));
         assert!(!q.contains("verify_two"));
+    }
+
+    #[test]
+    fn call_rejects_non_get_methods_without_network() {
+        use crate::http::DEFAULT_PROFILE;
+        let dir = std::env::temp_dir().join(format!(
+            "mydouyin-client-readonly-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut client = DouyinClient::new(DEFAULT_PROFILE, &dir);
+        for method in ["POST", "post", "PUT", "DELETE"] {
+            let err = client.call(method, "/x", "", "a=1").unwrap_err();
+            assert!(
+                matches!(err, ApiError::Other(ref msg) if msg.contains("只读")),
+                "unexpected error for {method}: {err:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

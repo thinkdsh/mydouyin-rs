@@ -6,10 +6,16 @@
 use crate::client::query_escape;
 use crate::web::{WriteKind, WriteRequest};
 
-pub const LIKE_PATH: &str = "/aweme/v1/web/commit/item/digg/";
-pub const COLLECT_PATH: &str = "/aweme/v1/web/aweme/collect/";
+/// 写宿主（与 Go `WriteDomain` 一致）：点赞/收藏/评论赞/弹幕等写请求发往 www-hj.douyin.com。
+pub const WRITE_HOST: &str = "https://www-hj.douyin.com";
+/// 点赞/取消点赞走写宿主。
+pub const LIKE_PATH: &str = "https://www-hj.douyin.com/aweme/v1/web/commit/item/digg/";
+/// 收藏/取消收藏走写宿主。
+pub const COLLECT_PATH: &str = "https://www-hj.douyin.com/aweme/v1/web/aweme/collect/";
+/// 关注走 www.douyin.com（与 Go `followEndpoint` 一致）。
 pub const FOLLOW_ENDPOINT: &str = "https://www.douyin.com/aweme/v1/web/commit/follow/user/";
-pub const COMMENT_DIGG_PATH: &str = "/aweme/v1/web/comment/digg";
+/// 评论点赞走写宿主。
+pub const COMMENT_DIGG_PATH: &str = "https://www-hj.douyin.com/aweme/v1/web/comment/digg";
 
 /// 互动写请求重试次数（交互优先）。
 pub const INTERACTION_TRIES: u8 = 3;
@@ -120,7 +126,10 @@ mod tests {
     fn like_requests_on_and_off() {
         let on = like_request("7372484719365098803", true);
         assert_eq!(on.endpoint, LIKE_PATH);
-        assert_eq!(on.endpoint, "/aweme/v1/web/commit/item/digg/");
+        assert_eq!(
+            on.endpoint,
+            "https://www-hj.douyin.com/aweme/v1/web/commit/item/digg/"
+        );
         assert_eq!(on.query, "");
         assert_eq!(on.body, "aweme_id=7372484719365098803&item_type=0&type=1");
         assert_eq!(on.content_type, FORM_CONTENT_TYPE);
@@ -144,7 +153,10 @@ mod tests {
     fn collect_requests_for_photo_note_aweme_type_68() {
         let on = collect_request("7372484719365098803", 68, true);
         assert_eq!(on.endpoint, COLLECT_PATH);
-        assert_eq!(on.endpoint, "/aweme/v1/web/aweme/collect/");
+        assert_eq!(
+            on.endpoint,
+            "https://www-hj.douyin.com/aweme/v1/web/aweme/collect/"
+        );
         assert_eq!(on.query, "");
         assert_eq!(
             on.body,
@@ -189,7 +201,10 @@ mod tests {
     fn comment_digg_requests_reply_and_toggle() {
         let top_on = comment_digg_request("video1", "cid1", false, true);
         assert_eq!(top_on.endpoint, COMMENT_DIGG_PATH);
-        assert_eq!(top_on.endpoint, "/aweme/v1/web/comment/digg");
+        assert_eq!(
+            top_on.endpoint,
+            "https://www-hj.douyin.com/aweme/v1/web/comment/digg"
+        );
         assert_eq!(
             top_on.query,
             "app_name=aweme&aweme_id=video1&channel_id=0&cid=cid1&digg_type=1&enter_from=video_detail&item_type=0&level=1&previous_page=video_detail"

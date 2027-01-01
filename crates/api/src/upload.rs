@@ -489,13 +489,33 @@ struct RawRequest {
     body: Option<Vec<u8>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+// 含临时上传凭证/会话密钥：不派生 Debug，避免日志/错误输出泄漏（手写脱敏实现）。
+#[derive(Clone, PartialEq, Eq)]
 struct UploadAddress {
     host: String,
     store_uri: String,
     auth: String,
     session_key: String,
     extra_headers: Vec<(String, String)>,
+}
+
+impl std::fmt::Debug for UploadAddress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UploadAddress")
+            .field("host", &self.host)
+            .field("store_uri_len", &self.store_uri.len())
+            .field("auth", &"<redacted>")
+            .field("session_key", &"<redacted>")
+            .field(
+                "extra_header_names",
+                &self
+                    .extra_headers
+                    .iter()
+                    .map(|(k, _)| k)
+                    .collect::<Vec<_>>(),
+            )
+            .finish()
+    }
 }
 
 fn set_header(headers: &mut Vec<(String, String)>, name: &str, value: String) {

@@ -2,7 +2,8 @@
 //! 与 `internal/dy/write.go` 的 `SendDanmaku`）。
 //!
 //! 拉取走 GET `/aweme/v1/web/danmaku/get_v2/`（按 32s 窗口）；发送走写闸门的
-//! POST 表单请求 `/aweme/v1/web/danmaku/post_v2/`（query 携带参数，body 为空）。
+//! POST 表单请求 `https://www-hj.douyin.com/aweme/v1/web/danmaku/post_v2/`（写宿主；
+//! query 携带参数，body 为空）。
 
 use serde_json::Value;
 
@@ -11,7 +12,7 @@ use crate::http::ApiError;
 use crate::web::{WriteKind, WriteRequest};
 
 pub const DANMAKU_PATH: &str = "/aweme/v1/web/danmaku/get_v2/";
-pub const DANMAKU_SEND_PATH: &str = "/aweme/v1/web/danmaku/post_v2/";
+pub const DANMAKU_SEND_PATH: &str = "https://www-hj.douyin.com/aweme/v1/web/danmaku/post_v2/";
 /// 发送弹幕的写请求重试次数（交互优先）。
 pub const DANMAKU_SEND_TRIES: u8 = 3;
 
@@ -302,7 +303,10 @@ mod tests {
     fn send_request_is_form_post_with_query_params_and_empty_body() {
         let req = danmaku_send_request("video1", "123456", 4500, "前方高能");
         assert_eq!(req.endpoint, DANMAKU_SEND_PATH);
-        assert_eq!(req.endpoint, "/aweme/v1/web/danmaku/post_v2/");
+        assert_eq!(
+            req.endpoint,
+            "https://www-hj.douyin.com/aweme/v1/web/danmaku/post_v2/"
+        );
         assert_eq!(
             req.query,
             "item_id=video1&offset_time=4500&text=%E5%89%8D%E6%96%B9%E9%AB%98%E8%83%BD&user_id=123456&enter_from=video_detail&previous_page=video_detail"

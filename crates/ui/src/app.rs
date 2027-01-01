@@ -169,6 +169,18 @@ impl MydouyinApp {
     fn drain_events(&mut self, ctx: &egui::Context) -> Option<Arc<VideoFrame>> {
         let mut latest = None;
         while let Some(evt) = self.handle.try_recv() {
+            // 后续读取结束/报错会更新读取内容与错误条，清掉此前残留的验证结果提示条。
+            if !self.verify_active
+                && matches!(
+                    &evt,
+                    CoreEvent::Error(_)
+                        | CoreEvent::ReadData { result: Err(_), .. }
+                        | CoreEvent::Comments { loading: false, .. }
+                        | CoreEvent::Replies { .. }
+                )
+            {
+                self.verify_message = None;
+            }
             match evt {
                 CoreEvent::Frame(f) => latest = Some(f),
                 CoreEvent::VideoStarted {
@@ -385,7 +397,8 @@ impl MydouyinApp {
         }
         let (next, cmd) = comments_toggle(self.comments.open);
         if next {
-            self.comments.begin_open();
+            let video_id = self.meta.as_ref().map(|m| m.id.clone());
+            self.comments.begin_open_for_video(video_id.as_deref());
         } else {
             self.comments.close();
         }

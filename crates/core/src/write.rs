@@ -24,6 +24,8 @@ pub const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_RETRY_DELAY: Duration = Duration::from_secs(1);
 /// 写操作结果未确认（求值超时）：请求可能已经到达抖音，自动重试可能造成重复副作用。
 pub const MSG_WRITE_UNCONFIRMED: &str = "写操作未确认，请刷新后确认";
+/// 写页面已关闭：宿主/账号页面已销毁，重试无意义且可能重复副作用。
+pub const MSG_PAGE_CLOSED: &str = "抖音网页已关闭，请稍后重试";
 /// 评论发布单次 JS 求值超时（JS 内最长 15s captcha 等待 + fetch，参考 Go 35s）。
 pub const COMMENT_PUBLISH_TIMEOUT: Duration = Duration::from_secs(35);
 /// 评论发布结果未确认（网络/eval 超时/空响应/非 JSON）：绝不自动重试，避免重复发帖。
@@ -162,6 +164,10 @@ pub fn send_write(
             // 求值超时无法判断请求是否已生效：不自动重试，避免重复副作用。
             Err(WebPageError::Timeout) => {
                 return Err(WriteFailure::Unconfirmed(MSG_WRITE_UNCONFIRMED.to_string()));
+            }
+            // 页面已关闭是致命错误：不重试（重试只会对已销毁页面反复失败/重复副作用）。
+            Err(WebPageError::Closed) => {
+                return Err(WriteFailure::Web(MSG_PAGE_CLOSED.to_string()));
             }
             Err(e) => {
                 last = e.to_string();
@@ -339,7 +345,7 @@ pub fn validate_follow_reply(reply: &WriteReply, on: bool) -> Result<i64, String
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mydouyin_api::web::{WebPageError, WriteKind};
+    use mydouyin_api::web::{VerifyFlowMode, VerifyFlowResult, WebPageError, WriteKind};
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{mpsc, Arc};
@@ -400,6 +406,17 @@ mod tests {
             _timeout: Duration,
         ) -> Result<(), WebPageError> {
             Ok(())
+        }
+
+        fn run_verify_flow(
+            &self,
+            _mode: &VerifyFlowMode,
+            _timeout: Duration,
+        ) -> Result<VerifyFlowResult, WebPageError> {
+            Ok(VerifyFlowResult {
+                passed: true,
+                message: None,
+            })
         }
 
         fn cookies(&self) -> Result<Vec<(String, String)>, WebPageError> {
@@ -466,6 +483,17 @@ mod tests {
             other => panic!("expected Unconfirmed, got {other:?}"),
         }
         assert_eq!(page.script_count(), 1, "timeout must not retry write");
+    }
+
+    #[test]
+    fn closed_eval_error_is_fatal_without_retry() {
+        let page = MockPage::new(vec![Err(WebPageError::Closed), ok_reply()]);
+        let req = like_req(3);
+        match send(&page, &req) {
+            Err(WriteFailure::Web(msg)) => assert_eq!(msg, MSG_PAGE_CLOSED),
+            other => panic!("expected Web failure for closed page, got {other:?}"),
+        }
+        assert_eq!(page.script_count(), 1, "closed page must not retry");
     }
 
     #[test]

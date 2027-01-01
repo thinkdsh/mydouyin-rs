@@ -205,6 +205,17 @@ impl AccountStore {
         Ok(self.dir.join(WEBVIEW_DIR).join(session))
     }
 
+    /// 删除指定会话的 WebView2 用户数据目录（仅在页面宿主已关闭并排空后调用）。
+    pub fn remove_webview_dir(&self, session: &str) -> bool {
+        match self.webview_dir(session) {
+            Ok(dir) => match std::fs::remove_dir_all(&dir) {
+                Ok(()) => true,
+                Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+            },
+            Err(_) => false,
+        }
+    }
+
     pub fn load_accounts(&self) -> Accounts {
         let Ok(raw) = read_private(&self.accounts_path()) else {
             return Accounts::default();
@@ -332,12 +343,11 @@ impl AccountStore {
         self.write_accounts(accs)?;
         write_private(&self.current_cookies_path(), &cookie_bytes)
             .map_err(|e| format!("write current cookies: {e}"))?;
+        // 只清理 Cookie 文件；WebView 目录必须等 runtime 关闭并排空页面宿主后再由后台
+        // 线程删除（见 runtime `close_page_and_remove`），否则锁定的 profile 文件会残留。
         for old in &dropped {
             if let Ok(path) = self.account_cookies_path(old) {
                 let _ = std::fs::remove_file(path);
-            }
-            if let Ok(dir) = self.webview_dir(old) {
-                let _ = std::fs::remove_dir_all(dir);
             }
         }
         Ok(dropped)
@@ -391,7 +401,7 @@ impl AccountStore {
         }
         self.write_accounts(&next)?;
         let _ = std::fs::remove_file(self.account_cookies_path(session)?);
-        let _ = std::fs::remove_dir_all(self.webview_dir(session)?);
+        // WebView 目录由 runtime 在页面宿主关闭并排空后删除（不在此处删除）。
         *accs = next;
         Ok(next_session)
     }
@@ -422,7 +432,7 @@ impl AccountStore {
         }
         self.write_accounts(&next)?;
         let _ = std::fs::remove_file(self.account_cookies_path(&current)?);
-        let _ = std::fs::remove_dir_all(self.webview_dir(&current)?);
+        // WebView 目录由 runtime 在页面宿主关闭并排空后删除（不在此处删除）。
         *accs = next;
         Ok(())
     }
@@ -474,8 +484,8 @@ fn migrate_legacy_accounts(list: Vec<LegacyAccount>) -> Accounts {
     .valid()
 }
 
-fn normalize_loaded_cookies(list: &mut [Cookie]) {
-    for c in list {
+fn normalize_loaded_cookies(list: &mut Vec<Cookie>) {
+    for c in list.iter_mut() {
         if c.domain.trim().is_empty() {
             c.domain = ".douyin.com".into();
         }
@@ -483,6 +493,12 @@ fn normalize_loaded_cookies(list: &mut [Cookie]) {
             c.path = "/".into();
         }
     }
+    // 损坏/手改的 Cookie 文件同样拒绝控制字符值/非法名（防止请求头注入）。
+    list.retain(|c| {
+        !c.name.trim().is_empty()
+            && cookies::valid_cookie_name(&c.name)
+            && cookies::valid_cookie_value(&c.value)
+    });
 }
 
 #[cfg(test)]
@@ -702,6 +718,9 @@ mod tests {
         assert_eq!(accs.list.len(), 1);
         assert_eq!(accs.list[0].session, s2);
         assert!(!store.account_cookies_path(&s1).unwrap().exists());
+        // upsert 不再在 store 内删除 WebView 目录：留给 runtime 关闭页面宿主后清理。
+        assert!(store.webview_dir(&s1).unwrap().is_dir());
+        assert!(store.remove_webview_dir(&s1));
         assert!(!store.webview_dir(&s1).unwrap().exists());
         assert_eq!(read_mirror_header(&store), "sessionid=new; ttwid=tt");
         assert_eq!(store.load_accounts().current, s2);
@@ -1032,6 +1051,81 @@ mod tests {
         assert!(ghost_dir.is_dir());
         assert_eq!(accs.list.len(), 1);
         assert_eq!(accs.current, s1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn store_mutations_leave_webview_dirs_for_runtime_cleanup() {
+        let dir = temp_dir("webview-deferred");
+        let store = AccountStore::new(&dir);
+        let mut accs = Accounts::default();
+        let s1 = accs.new_session();
+        store
+            .upsert(
+                &mut accs,
+                account(&s1, "1", "SEC1", "one"),
+                &sample_cookies("c1"),
+            )
+            .unwrap();
+        let s2 = accs.new_session();
+        store
+            .upsert(
+                &mut accs,
+                account(&s2, "2", "SEC2", "two"),
+                &sample_cookies("c2"),
+            )
+            .unwrap();
+        std::fs::create_dir_all(store.webview_dir(&s1).unwrap()).unwrap();
+        std::fs::create_dir_all(store.webview_dir(&s2).unwrap()).unwrap();
+
+        // 删除非当前账号：Cookie 文件删除，WebView 目录保留待后台清理。
+        store.remove(&mut accs, &s1).unwrap();
+        assert!(!store.account_cookies_path(&s1).unwrap().exists());
+        assert!(store.webview_dir(&s1).unwrap().is_dir());
+
+        // 退出登录：Cookie 文件删除，WebView 目录同样保留待关闭宿主后清理。
+        store.logout(&mut accs).unwrap();
+        assert!(!store.account_cookies_path(&s2).unwrap().exists());
+        assert!(store.webview_dir(&s2).unwrap().is_dir());
+
+        assert!(store.remove_webview_dir(&s1));
+        assert!(store.remove_webview_dir(&s2));
+        assert!(!store.webview_dir(&s1).unwrap().exists());
+        assert!(!store.webview_dir(&s2).unwrap().exists());
+        // 已不存在的目录返回 true（幂等）；非法会话名返回 false。
+        assert!(store.remove_webview_dir(&s1));
+        assert!(!store.remove_webview_dir("../bad"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loaded_cookies_reject_control_chars_and_invalid_names() {
+        let dir = temp_dir("loaded-control");
+        let store = AccountStore::new(&dir);
+        let mut accs = Accounts::default();
+        let s1 = accs.new_session();
+        store
+            .upsert(
+                &mut accs,
+                account(&s1, "1", "SEC1", "one"),
+                &sample_cookies("c1"),
+            )
+            .unwrap();
+        let raw = r#"[
+            {"name":"sessionid","value":"sess","domain":".douyin.com","path":"/"},
+            {"name":"bad","value":"x\u0001y","domain":".douyin.com","path":"/"},
+            {"name":"bad2","value":"p\u007fq","domain":".douyin.com","path":"/"},
+            {"name":"bad name","value":"x","domain":".douyin.com","path":"/"},
+            {"name":"ttwid","value":"tt","domain":".douyin.com","path":"/"}
+        ]"#;
+        write_private(&store.account_cookies_path(&s1).unwrap(), raw.as_bytes()).unwrap();
+        let loaded = store.load_cookies(&s1).unwrap();
+        let names: Vec<&str> = loaded.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["sessionid", "ttwid"]);
+        assert_eq!(
+            store.cookie_header(&s1).unwrap(),
+            "sessionid=sess; ttwid=tt"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -37,12 +37,12 @@ use mydouyin_web::WebError;
 
 use crate::accounts::{Account, AccountStore, Accounts};
 use crate::comments::{
-    comment_read_error, CommentState, ReplyState, MSG_COMMENT_LOGIN_REQUIRED,
-    MSG_COMMENT_NEED_LOGIN,
+    comment_read_error, reset_comments_pending_video, CommentState, ReplyState,
+    MSG_COMMENT_LOGIN_REQUIRED, MSG_COMMENT_NEED_LOGIN,
 };
 use crate::cookies::{self, Cookie};
 use crate::history::{resume_position_ms, HistoryEntry, HistoryStore};
-use crate::images::{download_image, is_image_url, ImageCache};
+use crate::images::{download_image, is_image_url, ImageCache, MAX_CONCURRENT_IMAGE_DOWNLOADS};
 use crate::settings::Settings;
 use crate::verify::{
     apply_cookie_snapshot, cookies_from_pairs, execute_read,
@@ -1610,8 +1610,12 @@ struct CoreState {
     comments: CommentState,
     /// 公共图片内存缓存（头像/评论图/表情）。
     image_cache: ImageCache,
-    /// 正在后台下载的图片 URL 集合（避免重复请求）。
+    /// 正在下载/排队中的图片 URL 集合（同一 URL 并发去重）。
     image_inflight: HashSet<String>,
+    /// 超出并发上限、等待下载槽位的图片 URL（FIFO）。
+    image_queue: VecDeque<String>,
+    /// 当前运行的图片下载线程数（<= MAX_CONCURRENT_IMAGE_DOWNLOADS）。
+    image_active: usize,
 }
 
 impl CoreState {
@@ -1693,6 +1697,8 @@ impl CoreState {
             comments: CommentState::default(),
             image_cache: ImageCache::new(),
             image_inflight: HashSet::new(),
+            image_queue: VecDeque::new(),
+            image_active: 0,
         }
     }
 
@@ -2919,10 +2925,17 @@ impl CoreState {
     }
 
     fn cmd_open_comments(&mut self) {
-        let Some(video_id) = self.current_video_id() else {
+        if let Some(video_id) = self.current_video_id() {
+            self.open_comments_for(&video_id);
             return;
-        };
-        self.open_comments_for(&video_id);
+        }
+        // 尚无当前视频（启动加载/空队列）：记录面板已打开并立即回一个非 loading 的
+        // 空状态，结束 UI 的加载占位；视频开始后 `begin_interaction` 会按
+        // `comments_open` 自动加载新视频评论第一页。
+        self.comments_open = true;
+        reset_comments_pending_video(&mut self.comments);
+        self.emit_comments(true);
+        self.ensure_emojis();
     }
 
     fn cmd_close_comments(&mut self) {
@@ -3057,35 +3070,52 @@ impl CoreState {
             });
             return;
         }
+        // 同一 URL 并发去重（含排队中）；不同 URL 由 `spawn_next_image_downloads`
+        // 限制并发线程数，超出上限的进入 FIFO 队列，完成一个再补一个。
         if !self.image_inflight.insert(url.clone()) {
             return;
         }
-        let tx = self.task_tx.clone();
-        let url_thread = url.clone();
-        let spawned = thread::Builder::new()
-            .name("mydouyin-image".to_string())
-            .spawn(move || {
-                let bytes = download_image(&url_thread);
-                let _ = tx.send(InternalEvent::ImageDone {
-                    url: url_thread,
-                    bytes,
+        self.image_queue.push_back(url);
+        self.spawn_next_image_downloads();
+    }
+
+    /// 在并发上限内启动排队中的图片下载；线程创建失败按空字节失败回包并继续下一个。
+    fn spawn_next_image_downloads(&mut self) {
+        while self.image_active < MAX_CONCURRENT_IMAGE_DOWNLOADS {
+            let Some(url) = self.image_queue.pop_front() else {
+                break;
+            };
+            self.image_active += 1;
+            let tx = self.task_tx.clone();
+            let url_thread = url.clone();
+            let spawned = thread::Builder::new()
+                .name("mydouyin-image".to_string())
+                .spawn(move || {
+                    let bytes = download_image(&url_thread);
+                    let _ = tx.send(InternalEvent::ImageDone {
+                        url: url_thread,
+                        bytes,
+                    });
                 });
-            });
-        if spawned.is_err() {
-            self.image_inflight.remove(&url);
-            let _ = self.evt_tx.send(CoreEvent::Image {
-                url,
-                bytes: Vec::new(),
-            });
+            if spawned.is_err() {
+                self.image_active = self.image_active.saturating_sub(1);
+                self.image_inflight.remove(&url);
+                let _ = self.evt_tx.send(CoreEvent::Image {
+                    url,
+                    bytes: Vec::new(),
+                });
+            }
         }
     }
 
     fn handle_image_done(&mut self, url: String, bytes: Vec<u8>) {
+        self.image_active = self.image_active.saturating_sub(1);
         self.image_inflight.remove(&url);
         if !bytes.is_empty() {
             self.image_cache.insert(url.clone(), bytes.clone());
         }
         let _ = self.evt_tx.send(CoreEvent::Image { url, bytes });
+        self.spawn_next_image_downloads();
     }
 
     /// 处理后台读取任务返回的评论/回复/表情原始字节（在 core 线程解析并更新状态/事件）。

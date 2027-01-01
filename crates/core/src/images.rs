@@ -16,6 +16,8 @@ pub const IMAGE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const IMAGE_CACHE_MAX_ENTRIES: usize = 256;
 /// 内存缓存总字节上限（32MB）。
 pub const IMAGE_CACHE_MAX_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+/// 同时进行的公共图片下载上限（长评论列表一次请求大量图片时不至于线程/连接爆炸）。
+pub const MAX_CONCURRENT_IMAGE_DOWNLOADS: usize = 4;
 
 /// 是否为允许下载的 http/https 图片 URL（非 http(s)、空主机或含空白/控制字符拒绝）。
 pub fn is_image_url(url: &str) -> bool {
@@ -237,6 +239,7 @@ mod tests {
     fn default_limits_match_contract() {
         assert_eq!(IMAGE_CACHE_MAX_ENTRIES, 256);
         assert_eq!(IMAGE_CACHE_MAX_TOTAL_BYTES, 32 * 1024 * 1024);
+        assert_eq!(MAX_CONCURRENT_IMAGE_DOWNLOADS, 4);
         assert_eq!(MAX_IMAGE_BYTES, 5 * 1024 * 1024);
         assert_eq!(IMAGE_TIMEOUT, Duration::from_secs(10));
         let cache = ImageCache::new();

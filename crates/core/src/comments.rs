@@ -76,6 +76,20 @@ fn push_unique(items: &mut Vec<Comment>, incoming: &[Comment]) {
     }
 }
 
+/// 无当前视频时打开评论面板：重置为等待视频的非 loading 空状态（保留全局表情缓存）。
+///
+/// 该状态回包会结束 UI 的加载态；视频开始后 `runtime::begin_interaction` 会按
+/// `comments_open` 自动加载新视频评论第一页。
+pub fn reset_comments_pending_video(state: &mut CommentState) {
+    let emojis = std::mem::take(&mut state.emojis);
+    let emojis_loaded = state.emojis_loaded;
+    *state = CommentState {
+        emojis,
+        emojis_loaded,
+        ..CommentState::default()
+    };
+}
+
 impl CommentState {
     /// 打开评论面板/切换视频：重置当前视频的评论与回复状态（保留表情缓存）。
     pub fn reset_for_video(&mut self, video_id: &str) {
@@ -490,5 +504,33 @@ mod tests {
         assert!(comment_read_error(&other, false).contains("评论加载失败"));
         assert!(comment_read_error(&other, true).contains("回复加载失败"));
         assert!(MSG_COMMENT_NEED_LOGIN.contains("请先登录"));
+    }
+
+    #[test]
+    fn open_without_video_resets_to_non_loading_while_keeping_emojis() {
+        let mut st = CommentState::default();
+        st.reset_for_video("v1");
+        st.apply_comments_page(page(&[("c1", 1)], 20, true), true);
+        st.apply_replies_page("c1", page(&[("r1", 2)], 20, true), true);
+        st.emojis = vec![Emoji {
+            name: "微笑".into(),
+            url: "https://p.example/smile.png".into(),
+        }];
+        st.emojis_loaded = true;
+        st.loading = true;
+
+        reset_comments_pending_video(&mut st);
+
+        // 无当前视频：视频 ID 为空、列表/回复清空、loading=false 结束 UI 等待态。
+        assert!(st.video_id.is_empty());
+        assert!(st.items.is_empty());
+        assert!(st.replies.is_empty());
+        assert!(!st.has_more);
+        assert!(!st.loading);
+        assert!(st.error.is_none());
+        // 全局表情缓存保留（不重新拉取）。
+        assert!(st.emojis_loaded);
+        assert_eq!(st.emojis.len(), 1);
+        assert_eq!(st.emojis[0].name, "微笑");
     }
 }

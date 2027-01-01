@@ -62,16 +62,46 @@ pub fn decode_image(bytes: &[u8]) -> Option<egui::ColorImage> {
     if bytes.is_empty() {
         return None;
     }
-    let img = image::load_from_memory(bytes).ok()?;
-    let rgba = img.to_rgba8();
-    let (w, h) = rgba.dimensions();
+    // 先只读图片头尺寸，超大图在完整解码前即拒绝（不占用解码内存）。
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let (w, h) = reader.into_dimensions().ok()?;
     if w == 0 || h == 0 || (w as u64).saturating_mul(h as u64) > MAX_DECODED_PIXELS {
         return None;
     }
+    let img = image::load_from_memory(bytes).ok()?;
+    let rgba = img.to_rgba8();
+    let (rw, rh) = rgba.dimensions();
+    if rw == 0 || rh == 0 || (rw as u64).saturating_mul(rh as u64) > MAX_DECODED_PIXELS {
+        return None;
+    }
     Some(egui::ColorImage::from_rgba_unmultiplied(
-        [w as usize, h as usize],
+        [rw as usize, rh as usize],
         rgba.as_raw(),
     ))
+}
+
+/// 单个图片 URL 的请求/显示状态（独立于纹理缓存淘汰，淘汰纹理不删除状态）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageState {
+    /// 已发送 `FetchImage`，等待核心回包。
+    Requested,
+    /// 纹理已就绪。
+    Loaded,
+    /// 核心返回空字节或解码失败：显示占位，不自动重试。
+    Failed,
+    /// 纹理因容量上限被淘汰：不再自动请求，仅显示占位（显式刷新可重试）。
+    Evicted,
+}
+
+/// 空列表占位文案：无当前视频时提示等待视频开始，否则“暂无评论”。
+pub fn empty_comments_label(video_id: &str) -> &'static str {
+    if video_id.trim().is_empty() {
+        "当前没有视频，视频开始后自动加载评论"
+    } else {
+        "暂无评论"
+    }
 }
 
 /// 某条评论的楼中楼回复视图状态。
@@ -96,6 +126,8 @@ pub struct CommentsPanel {
     pub emoji_map: HashMap<String, String>,
     /// URL → 纹理（`None` 表示占位：未返回/解码失败/失败字节）。
     pub textures: HashMap<String, Option<egui::TextureHandle>>,
+    /// URL → 请求/显示状态；纹理淘汰只移除 `textures`，不删除本表，避免每帧重复请求。
+    image_states: HashMap<String, ImageState>,
     texture_order: VecDeque<String>,
     texture_seq: u64,
 }
@@ -119,19 +151,27 @@ impl CommentsPanel {
             emojis: Vec::new(),
             emoji_map: HashMap::new(),
             textures: HashMap::new(),
+            image_states: HashMap::new(),
             texture_order: VecDeque::new(),
             texture_seq: 0,
         }
     }
 
     /// 打开面板时清空本地旧内容（等待核心 `Comments{reset:true}` 事件）。
+    ///
+    /// 面板已打开时再次进入（“刷新”按钮）视为显式重试：清除失败/被淘汰的图片状态，
+    /// 下一帧对当前可见 URL 各重新请求一次。
     pub fn begin_open(&mut self) {
+        let was_open = self.open;
         self.open = true;
         self.comments.clear();
         self.replies.clear();
         self.has_more = false;
         self.error = None;
         self.loading = true;
+        if was_open {
+            self.retry_failed_images();
+        }
     }
 
     pub fn close(&mut self) {
@@ -140,6 +180,9 @@ impl CommentsPanel {
     }
 
     /// 写入/替换某个 URL 的纹理槽位：容量超过上限时按最早插入淘汰。
+    ///
+    /// 淘汰仅移除纹理（释放显存）并把状态标记为 `Evicted`，请求记录保留，因此
+    /// `ensure_requests` 不会在后续帧重复请求同一 URL。
     fn insert_texture_slot(&mut self, url: String, tex: Option<egui::TextureHandle>) {
         if let Some(existing) = self.textures.get_mut(&url) {
             if tex.is_some() {
@@ -151,10 +194,45 @@ impl CommentsPanel {
             let Some(oldest) = self.texture_order.pop_front() else {
                 break;
             };
-            self.textures.remove(&oldest);
+            if self.textures.remove(&oldest).is_some() {
+                if let Some(state) = self.image_states.get_mut(&oldest) {
+                    *state = ImageState::Evicted;
+                }
+            }
         }
         self.textures.insert(url.clone(), tex);
         self.texture_order.push_back(url);
+    }
+
+    /// 纯状态转移：对从未见过的非空 URL 插入占位并标记 `Requested`，返回本次需
+    /// 发送 `FetchImage` 的 URL 列表（每 URL 仅一次）。
+    ///
+    /// 已请求/已加载/失败/被淘汰的 URL 均保存在 `image_states` 中（淘汰不删除），
+    /// 重复调用（每帧）不会产生重复请求，也不会因纹理淘汰而重插占位造成缓存抖动。
+    pub fn ensure_requests(&mut self, urls: &[String]) -> Vec<String> {
+        let mut out = Vec::new();
+        for raw in urls {
+            let url = raw.trim();
+            if url.is_empty() || self.image_states.contains_key(url) {
+                continue;
+            }
+            self.image_states
+                .insert(url.to_string(), ImageState::Requested);
+            self.insert_texture_slot(url.to_string(), None);
+            out.push(url.to_string());
+        }
+        out
+    }
+
+    /// 显式刷新/重试：清除失败/被淘汰状态，下一帧对可见 URL 重新各请求一次
+    /// （不重试已就绪或仍在进行的请求）。
+    pub fn retry_failed_images(&mut self) {
+        self.image_states
+            .retain(|_, st| !matches!(st, ImageState::Failed | ImageState::Evicted));
+    }
+
+    pub fn image_state(&self, url: &str) -> Option<ImageState> {
+        self.image_states.get(url).copied()
     }
 
     pub fn on_comments_event(
@@ -222,9 +300,13 @@ impl CommentsPanel {
                 let name = format!("comment_img_{}", self.texture_seq);
                 self.texture_seq = self.texture_seq.wrapping_add(1);
                 let tex = ctx.load_texture(name, color, egui::TextureOptions::LINEAR);
-                self.insert_texture_slot(url, Some(tex));
+                self.insert_texture_slot(url.clone(), Some(tex));
+                self.image_states.insert(url, ImageState::Loaded);
             }
-            None => self.insert_texture_slot(url, None),
+            None => {
+                self.insert_texture_slot(url.clone(), None);
+                self.image_states.insert(url, ImageState::Failed);
+            }
         }
     }
 
@@ -299,14 +381,10 @@ impl CommentsPanel {
         });
         ui.separator();
 
-        // 收集本轮需要的图片 URL：首次出现插入占位并请求核心下载（每 URL 一次）。
+        // 收集本轮需要的图片 URL：仅对从未请求过的 URL 发送一次 FetchImage；
+        // 被淘汰/失败的 URL 保留状态、只显示占位，不在每帧重复请求与解码。
         let needed = self.collect_urls();
-        for url in needed {
-            let url = url.trim().to_string();
-            if url.is_empty() || self.textures.contains_key(&url) {
-                continue;
-            }
-            self.insert_texture_slot(url.clone(), None);
+        for url in self.ensure_requests(&needed) {
             handle.send(UiCommand::FetchImage { url });
         }
 
@@ -317,7 +395,7 @@ impl CommentsPanel {
             ui.colored_label(ERROR_COLOR, err);
         }
         if self.comments.is_empty() && !self.loading && self.error.is_none() {
-            ui.label("暂无评论");
+            ui.label(empty_comments_label(&self.video_id));
         }
 
         let comments = &self.comments;
@@ -677,6 +755,128 @@ mod tests {
             liked,
             pics: Vec::new(),
         }
+    }
+
+    fn png_1x1() -> Vec<u8> {
+        let mut bytes = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut bytes, 1, 1);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().unwrap();
+            writer.write_image_data(&[255, 0, 0, 255]).unwrap();
+        }
+        bytes
+    }
+
+    #[test]
+    fn ensure_requests_dedupes_new_urls_and_only_requests_once() {
+        let mut panel = CommentsPanel::new();
+        let batch = vec![
+            "u1".to_string(),
+            "u1".to_string(),
+            " u2 ".to_string(),
+            "".to_string(),
+            "   ".to_string(),
+        ];
+        assert_eq!(panel.ensure_requests(&batch), vec!["u1", "u2"]);
+        assert_eq!(panel.image_state("u1"), Some(ImageState::Requested));
+        assert!(panel.textures.contains_key("u1"));
+        assert!(panel.textures.contains_key("u2"));
+        // 重复帧调用不产生重复请求，也不重复插入占位。
+        assert!(panel.ensure_requests(&batch).is_empty());
+        assert!(panel.ensure_requests(&batch).is_empty());
+        assert_eq!(panel.textures.len(), 2);
+        // 新 URL 仅首次出现时请求一次。
+        assert_eq!(
+            panel.ensure_requests(&["u2".into(), "u3".into()]),
+            vec!["u3"]
+        );
+        assert!(panel.ensure_requests(&["u3".into()]).is_empty());
+    }
+
+    #[test]
+    fn evicted_texture_is_not_re_requested_on_later_frames() {
+        let mut panel = CommentsPanel::new();
+        assert_eq!(
+            panel.ensure_requests(&["u1".into(), "u2".into()]),
+            vec!["u1", "u2"]
+        );
+        let extra: Vec<String> = (0..MAX_TEXTURES + 5).map(|i| format!("x{i}")).collect();
+        assert_eq!(panel.ensure_requests(&extra).len(), MAX_TEXTURES + 5);
+        assert_eq!(panel.textures.len(), MAX_TEXTURES);
+        // 最早插入的 u1/u2 被淘汰：纹理移除、状态标记 Evicted。
+        assert!(!panel.textures.contains_key("u1"));
+        assert_eq!(panel.image_state("u1"), Some(ImageState::Evicted));
+        assert_eq!(panel.image_state("u2"), Some(ImageState::Evicted));
+
+        // 后续帧再次收集全部旧 URL：不重发 FetchImage、不重插占位（缓存不抖动）。
+        let mut all = vec!["u1".to_string(), "u2".to_string()];
+        all.extend(extra.iter().cloned());
+        for _ in 0..5 {
+            assert!(panel.ensure_requests(&all).is_empty());
+            assert_eq!(panel.textures.len(), MAX_TEXTURES);
+            assert!(!panel.textures.contains_key("u1"));
+            assert_eq!(panel.image_state("u1"), Some(ImageState::Evicted));
+        }
+        // 新的 URL 仍只请求一次。
+        assert_eq!(panel.ensure_requests(&["fresh".into()]), vec!["fresh"]);
+        assert!(panel.ensure_requests(&["fresh".into()]).is_empty());
+    }
+
+    #[test]
+    fn explicit_retry_clears_failed_and_evicted_states_only() {
+        let mut panel = CommentsPanel::new();
+        panel.ensure_requests(&["evicted".into(), "failed".into(), "ok".into()]);
+        panel
+            .image_states
+            .insert("evicted".into(), ImageState::Evicted);
+        panel
+            .image_states
+            .insert("failed".into(), ImageState::Failed);
+        panel.image_states.insert("ok".into(), ImageState::Loaded);
+
+        panel.retry_failed_images();
+
+        assert_eq!(panel.image_state("evicted"), None);
+        assert_eq!(panel.image_state("failed"), None);
+        assert_eq!(panel.image_state("ok"), Some(ImageState::Loaded));
+        // 仅被清除的 URL 在下一帧重新各请求一次。
+        assert_eq!(
+            panel.ensure_requests(&["evicted".into(), "failed".into(), "ok".into()]),
+            vec!["evicted", "failed"]
+        );
+    }
+
+    #[test]
+    fn on_image_marks_loaded_or_failed_and_blocks_auto_retry() {
+        let ctx = egui::Context::default();
+        let mut panel = CommentsPanel::new();
+        panel.ensure_requests(&["good".into(), "bad".into()]);
+        panel.on_image(&ctx, "good".into(), png_1x1());
+        panel.on_image(&ctx, "bad".into(), Vec::new());
+
+        assert_eq!(panel.image_state("good"), Some(ImageState::Loaded));
+        assert!(matches!(panel.textures.get("good"), Some(Some(_))));
+        assert_eq!(panel.image_state("bad"), Some(ImageState::Failed));
+        assert!(matches!(panel.textures.get("bad"), Some(None)));
+        // 已加载/已失败均不再自动请求。
+        assert!(panel
+            .ensure_requests(&["good".into(), "bad".into()])
+            .is_empty());
+    }
+
+    #[test]
+    fn empty_state_label_distinguishes_missing_video() {
+        assert_eq!(empty_comments_label("v1"), "暂无评论");
+        assert_eq!(
+            empty_comments_label(""),
+            "当前没有视频，视频开始后自动加载评论"
+        );
+        assert_eq!(
+            empty_comments_label("  "),
+            "当前没有视频，视频开始后自动加载评论"
+        );
     }
 
     #[test]

@@ -25,6 +25,15 @@ const CURRENT_COOKIES_FILE: &str = "cookies.json";
 const ACCOUNT_COOKIES_DIR: &str = "account-cookies";
 const WEBVIEW_DIR: &str = "webview";
 const LEGACY_SESSION: &str = "default";
+const INVALID_SESSION_ERR: &str = "账号会话名无效";
+
+/// 会话名必须是 `[A-Za-z0-9_-]+`（非空，不含 `..`/路径分隔符等），用于安全拼接路径。
+pub fn is_valid_session(session: &str) -> bool {
+    !session.is_empty()
+        && session
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Account {
@@ -122,7 +131,7 @@ impl Accounts {
             list: Vec::new(),
         };
         for acc in self.list {
-            if acc.session.trim().is_empty()
+            if !is_valid_session(&acc.session)
                 || acc.uid.trim().is_empty()
                 || acc.sec_uid.trim().is_empty()
             {
@@ -133,7 +142,10 @@ impl Accounts {
             }
             out.list.push(acc);
         }
-        if out.current.is_empty() || out.index_of(&out.current).is_none() {
+        if out.current.is_empty()
+            || !is_valid_session(&out.current)
+            || out.index_of(&out.current).is_none()
+        {
             out.current = out
                 .list
                 .first()
@@ -170,18 +182,27 @@ impl AccountStore {
         self.dir.join(ACCOUNTS_FILE)
     }
 
-    pub fn account_cookies_path(&self, session: &str) -> PathBuf {
-        self.dir
+    /// 各账号 Cookie 文件路径；会话名非法时拒绝（返回 `Err`），避免路径穿越。
+    pub fn account_cookies_path(&self, session: &str) -> Result<PathBuf, String> {
+        if !is_valid_session(session) {
+            return Err(INVALID_SESSION_ERR.to_string());
+        }
+        Ok(self
+            .dir
             .join(ACCOUNT_COOKIES_DIR)
-            .join(format!("{session}.json"))
+            .join(format!("{session}.json")))
     }
 
     pub fn current_cookies_path(&self) -> PathBuf {
         self.dir.join(CURRENT_COOKIES_FILE)
     }
 
-    pub fn webview_dir(&self, session: &str) -> PathBuf {
-        self.dir.join(WEBVIEW_DIR).join(session)
+    /// 各账号 WebView 用户数据目录；会话名非法时拒绝（返回 `Err`）。
+    pub fn webview_dir(&self, session: &str) -> Result<PathBuf, String> {
+        if !is_valid_session(session) {
+            return Err(INVALID_SESSION_ERR.to_string());
+        }
+        Ok(self.dir.join(WEBVIEW_DIR).join(session))
     }
 
     pub fn load_accounts(&self) -> Accounts {
@@ -205,13 +226,15 @@ impl AccountStore {
     }
 
     fn write_accounts(&self, a: &Accounts) -> Result<(), String> {
+        validate_accounts(a)?;
         let bytes = serde_json::to_vec(a).map_err(|e| format!("encode accounts: {e}"))?;
         write_private(&self.accounts_path(), &bytes).map_err(|e| format!("write accounts: {e}"))
     }
 
-    /// 读取账号 Cookie；`default` 会话在 `account-cookies/default.json` 不存在时回退旧 `cookies.json`。
+    /// 读取账号 Cookie；`default` 会话在 `account-cookies/default.json` 不存在时，
+    /// 仅当当前镜像仍是 M0 旧格式时回退旧 `cookies.json`（绝不把已覆盖的新格式镜像当作旧账号 Cookie）。
     pub fn load_cookies(&self, session: &str) -> Result<Vec<Cookie>, String> {
-        let path = self.account_cookies_path(session);
+        let path = self.account_cookies_path(session)?;
         if path.exists() {
             let raw = read_private(&path).map_err(|e| format!("read account cookies: {e}"))?;
             let mut list: Vec<Cookie> =
@@ -222,12 +245,38 @@ impl AccountStore {
         if session == LEGACY_SESSION {
             let raw = read_private(&self.current_cookies_path())
                 .map_err(|e| format!("read cookies: {e}"))?;
+            if !mirror_is_legacy_cookie_json(&raw) {
+                return Err("账号 Cookie 不存在".to_string());
+            }
             let mut list: Vec<Cookie> =
                 serde_json::from_slice(&raw).map_err(|_| "Cookie 数据格式无效".to_string())?;
             normalize_loaded_cookies(&mut list);
             return Ok(list);
         }
         Err("账号 Cookie 不存在".to_string())
+    }
+
+    /// 在覆盖当前镜像前，把 M0 旧 `cookies.json` 落到 `account-cookies/default.json`，
+    /// 仅当 `default` 仍在账号列表中且其独立 Cookie 文件缺失、镜像仍为旧格式时执行。
+    fn materialize_legacy_cookies(&self, accs: &Accounts) -> Result<(), String> {
+        if accs.index_of(LEGACY_SESSION).is_none() {
+            return Ok(());
+        }
+        let target = self.account_cookies_path(LEGACY_SESSION)?;
+        if target.exists() {
+            return Ok(());
+        }
+        let Ok(raw) = read_private(&self.current_cookies_path()) else {
+            return Ok(());
+        };
+        if !mirror_is_legacy_cookie_json(&raw) {
+            return Ok(());
+        }
+        let mut list: Vec<Cookie> =
+            serde_json::from_slice(&raw).map_err(|_| "Cookie 数据格式无效".to_string())?;
+        normalize_loaded_cookies(&mut list);
+        let bytes = serde_json::to_vec(&list).map_err(|e| format!("encode cookies: {e}"))?;
+        write_private(&target, &bytes).map_err(|e| format!("write account cookies: {e}"))
     }
 
     pub fn cookie_header(&self, session: &str) -> Option<String> {
@@ -247,28 +296,42 @@ impl AccountStore {
         account: Account,
         cookies: &[Cookie],
     ) -> Result<Vec<String>, String> {
+        validate_accounts(accs)?;
+        if !is_valid_session(&account.session) {
+            return Err(INVALID_SESSION_ERR.to_string());
+        }
+        self.materialize_legacy_cookies(accs)?;
         let session = account.session.clone();
         let dropped = accs.remember(account);
         accs.current = session.clone();
         let cookie_bytes =
             serde_json::to_vec(cookies).map_err(|e| format!("encode cookies: {e}"))?;
-        write_private(&self.account_cookies_path(&session), &cookie_bytes)
+        write_private(&self.account_cookies_path(&session)?, &cookie_bytes)
             .map_err(|e| format!("write account cookies: {e}"))?;
         self.write_accounts(accs)?;
         write_private(&self.current_cookies_path(), &cookie_bytes)
             .map_err(|e| format!("write current cookies: {e}"))?;
         for old in &dropped {
-            let _ = std::fs::remove_file(self.account_cookies_path(old));
-            let _ = std::fs::remove_dir_all(self.webview_dir(old));
+            if let Ok(path) = self.account_cookies_path(old) {
+                let _ = std::fs::remove_file(path);
+            }
+            if let Ok(dir) = self.webview_dir(old) {
+                let _ = std::fs::remove_dir_all(dir);
+            }
         }
         Ok(dropped)
     }
 
     /// 切换当前账号并同步当前镜像 `cookies.json`。
     pub fn switch(&self, accs: &mut Accounts, session: &str) -> Result<(), String> {
+        validate_accounts(accs)?;
+        if !is_valid_session(session) {
+            return Err(INVALID_SESSION_ERR.to_string());
+        }
         if accs.index_of(session).is_none() {
             return Err("账号不存在".to_string());
         }
+        self.materialize_legacy_cookies(accs)?;
         let cookies = self.load_cookies(session)?;
         let bytes = serde_json::to_vec(&cookies).map_err(|e| format!("encode cookies: {e}"))?;
         write_private(&self.current_cookies_path(), &bytes)
@@ -280,8 +343,17 @@ impl AccountStore {
         Ok(())
     }
 
-    /// 删除账号（含其 Cookie 文件与 WebView 目录）；若删除当前账号则切到列表第一个并更新镜像。
+    /// 删除账号（含其 Cookie 文件与 WebView 目录）；仅允许删除列表中存在的账号。
+    /// 若删除当前账号则切到列表第一个并更新镜像。
     pub fn remove(&self, accs: &mut Accounts, session: &str) -> Result<Option<String>, String> {
+        validate_accounts(accs)?;
+        if !is_valid_session(session) {
+            return Err(INVALID_SESSION_ERR.to_string());
+        }
+        if accs.index_of(session).is_none() {
+            return Err("账号不存在".to_string());
+        }
+        self.materialize_legacy_cookies(accs)?;
         let was_current = accs.current == session;
         let mut next = accs.clone();
         let next_session = next.remove(session);
@@ -297,14 +369,15 @@ impl AccountStore {
             }
         }
         self.write_accounts(&next)?;
-        let _ = std::fs::remove_file(self.account_cookies_path(session));
-        let _ = std::fs::remove_dir_all(self.webview_dir(session));
+        let _ = std::fs::remove_file(self.account_cookies_path(session)?);
+        let _ = std::fs::remove_dir_all(self.webview_dir(session)?);
         *accs = next;
         Ok(next_session)
     }
 
     /// 退出当前登录：删除当前账号与其页面会话；有其他账号则切到第一个，否则清空账号与镜像。
     pub fn logout(&self, accs: &mut Accounts) -> Result<(), String> {
+        validate_accounts(accs)?;
         let current = accs.current.clone();
         if current.is_empty() {
             if accs.list.is_empty() {
@@ -312,6 +385,10 @@ impl AccountStore {
             }
             return self.write_accounts(accs);
         }
+        if !is_valid_session(&current) {
+            return Err(INVALID_SESSION_ERR.to_string());
+        }
+        self.materialize_legacy_cookies(accs)?;
         let mut next = accs.clone();
         let next_session = next.remove(&current);
         if let Some(ns) = next_session.as_deref() {
@@ -323,11 +400,35 @@ impl AccountStore {
             let _ = std::fs::remove_file(self.current_cookies_path());
         }
         self.write_accounts(&next)?;
-        let _ = std::fs::remove_file(self.account_cookies_path(&current));
-        let _ = std::fs::remove_dir_all(self.webview_dir(&current));
+        let _ = std::fs::remove_file(self.account_cookies_path(&current)?);
+        let _ = std::fs::remove_dir_all(self.webview_dir(&current)?);
         *accs = next;
         Ok(())
     }
+}
+
+fn validate_accounts(a: &Accounts) -> Result<(), String> {
+    if !a.current.is_empty() && !is_valid_session(&a.current) {
+        return Err(INVALID_SESSION_ERR.to_string());
+    }
+    if a.list.iter().any(|acc| !is_valid_session(&acc.session)) {
+        return Err(INVALID_SESSION_ERR.to_string());
+    }
+    Ok(())
+}
+
+/// 判断 `cookies.json` 是否为 M0 旧格式（`Vec<{name,value}>`，无 `domain`/`path` 字段）。
+fn mirror_is_legacy_cookie_json(raw: &[u8]) -> bool {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(raw) else {
+        return false;
+    };
+    let Some(items) = value.as_array() else {
+        return false;
+    };
+    items.iter().all(|item| {
+        item.as_object()
+            .is_some_and(|obj| !obj.contains_key("domain") && !obj.contains_key("path"))
+    })
 }
 
 fn migrate_legacy_accounts(list: Vec<LegacyAccount>) -> Accounts {
@@ -529,7 +630,7 @@ mod tests {
 
         for path in [
             store.accounts_path(),
-            store.account_cookies_path(&session),
+            store.account_cookies_path(&session).unwrap(),
             store.current_cookies_path(),
         ] {
             let raw = std::fs::read(&path).unwrap();
@@ -564,8 +665,8 @@ mod tests {
                 &sample_cookies("old"),
             )
             .unwrap();
-        std::fs::create_dir_all(store.webview_dir(&s1)).unwrap();
-        assert!(store.webview_dir(&s1).is_dir());
+        std::fs::create_dir_all(store.webview_dir(&s1).unwrap()).unwrap();
+        assert!(store.webview_dir(&s1).unwrap().is_dir());
 
         let s2 = accs.new_session();
         let dropped = store
@@ -579,8 +680,8 @@ mod tests {
         assert_eq!(accs.current, s2);
         assert_eq!(accs.list.len(), 1);
         assert_eq!(accs.list[0].session, s2);
-        assert!(!store.account_cookies_path(&s1).exists());
-        assert!(!store.webview_dir(&s1).exists());
+        assert!(!store.account_cookies_path(&s1).unwrap().exists());
+        assert!(!store.webview_dir(&s1).unwrap().exists());
         assert_eq!(read_mirror_header(&store), "sessionid=new; ttwid=tt");
         assert_eq!(store.load_accounts().current, s2);
         let _ = std::fs::remove_dir_all(&dir);
@@ -621,7 +722,7 @@ mod tests {
         assert_eq!(next, None);
         assert_eq!(accs.current, s1);
         assert_eq!(accs.list.len(), 1);
-        assert!(!store.account_cookies_path(&s2).exists());
+        assert!(!store.account_cookies_path(&s2).unwrap().exists());
         assert_eq!(read_mirror_header(&store), "sessionid=c1; ttwid=tt");
 
         // 退出最后一个账号：清空列表/current、删除镜像。
@@ -629,7 +730,7 @@ mod tests {
         assert!(accs.list.is_empty());
         assert_eq!(accs.current, "");
         assert!(!store.current_cookies_path().exists());
-        assert!(!store.account_cookies_path(&s1).exists());
+        assert!(!store.account_cookies_path(&s1).unwrap().exists());
         let loaded = store.load_accounts();
         assert!(loaded.list.is_empty());
         assert_eq!(loaded.current, "");
@@ -667,7 +768,7 @@ mod tests {
         assert_eq!(accs.current, s1);
         assert_eq!(accs.list.len(), 1);
         assert_eq!(accs.list[0].session, s1);
-        assert!(!store.account_cookies_path(&s2).exists());
+        assert!(!store.account_cookies_path(&s2).unwrap().exists());
         assert_eq!(read_mirror_header(&store), "sessionid=c1; ttwid=tt");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -734,9 +835,182 @@ mod tests {
         let mut accs = accounts;
         let account = account("default", "12345", "12345", "Legacy");
         store.upsert(&mut accs, account, &cookies).unwrap();
-        assert!(store.account_cookies_path("default").exists());
+        assert!(store.account_cookies_path("default").unwrap().exists());
         assert_eq!(store.load_cookies("default").unwrap(), cookies);
         assert_eq!(store.load_accounts().current, "default");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_account_cookies_survive_adding_and_switching_to_new_account() {
+        let dir = temp_dir("legacy-add");
+        let store = AccountStore::new(&dir);
+        // M0 旧状态：accounts.json 为数组，cookies.json 为 account A 的旧格式 Cookie。
+        let legacy_accounts = r#"[{"uid":"111","name":"LegacyA","avatar":"","current":true}]"#;
+        write_private(&store.accounts_path(), legacy_accounts.as_bytes()).unwrap();
+        let legacy_cookies =
+            r#"[{"name":"sessionid","value":"legacyA"},{"name":"ttwid","value":"ttA"}]"#;
+        write_private(&store.current_cookies_path(), legacy_cookies.as_bytes()).unwrap();
+
+        let mut accs = store.load_accounts();
+        assert_eq!(accs.current, "default");
+        assert_eq!(accs.list.len(), 1);
+        assert_eq!(
+            store.cookie_header("default").unwrap(),
+            "sessionid=legacyA; ttwid=ttA"
+        );
+
+        // 添加账号 B：覆盖镜像前先把 A 的旧 Cookie 物化到 account-cookies/default.json。
+        let sb = accs.new_session();
+        store
+            .upsert(
+                &mut accs,
+                account(&sb, "222", "SEC222", "B"),
+                &sample_cookies("newB"),
+            )
+            .unwrap();
+        assert_eq!(accs.current, sb);
+        assert_eq!(accs.list.len(), 2);
+        assert!(store.account_cookies_path("default").unwrap().exists());
+        assert_eq!(read_mirror_header(&store), "sessionid=newB; ttwid=tt");
+        // A 的 Cookie 仍可读取，且不是已被覆盖的 B 镜像。
+        let a_cookies = store.load_cookies("default").unwrap();
+        assert_eq!(
+            cookies::cookie_header(&a_cookies),
+            "sessionid=legacyA; ttwid=ttA"
+        );
+
+        // 切回 A：镜像恢复为 A。
+        store.switch(&mut accs, "default").unwrap();
+        assert_eq!(accs.current, "default");
+        assert_eq!(read_mirror_header(&store), "sessionid=legacyA; ttwid=ttA");
+        assert_eq!(store.load_cookies("default").unwrap(), a_cookies);
+
+        // 切到 B 后退登 B：A 保留，镜像与账号列表回到 A。
+        store.switch(&mut accs, &sb).unwrap();
+        store.logout(&mut accs).unwrap();
+        assert_eq!(accs.current, "default");
+        assert_eq!(accs.list.len(), 1);
+        assert_eq!(accs.list[0].session, "default");
+        assert!(!store.account_cookies_path(&sb).unwrap().exists());
+        assert_eq!(store.load_cookies("default").unwrap(), a_cookies);
+        assert_eq!(read_mirror_header(&store), "sessionid=legacyA; ttwid=ttA");
+        let loaded = store.load_accounts();
+        assert_eq!(loaded.current, "default");
+        assert_eq!(loaded.list.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_fallback_never_serves_new_format_mirror_from_another_account() {
+        let dir = temp_dir("legacy-wrong-mirror");
+        let store = AccountStore::new(&dir);
+        let mut accs = Accounts {
+            current: "default".into(),
+            list: vec![account("default", "111", "111", "A")],
+        };
+        // 模拟旧缺陷：新格式镜像已被其它账号写入，而 default.json 缺失。
+        let bytes = serde_json::to_vec(&sample_cookies("otherB")).unwrap();
+        write_private(&store.current_cookies_path(), &bytes).unwrap();
+        assert!(store.load_cookies("default").is_err());
+
+        // upsert 不会把已被覆盖的新格式镜像误迁移为 default 的 Cookie。
+        let sb = accs.new_session();
+        store
+            .upsert(
+                &mut accs,
+                account(&sb, "222", "SEC222", "B"),
+                &sample_cookies("newB"),
+            )
+            .unwrap();
+        assert!(!store.account_cookies_path("default").unwrap().exists());
+        assert!(store.load_cookies("default").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalid_and_traversal_sessions_are_rejected() {
+        let dir = temp_dir("traversal");
+        let store = AccountStore::new(&dir);
+        for bad in [
+            "../accounts",
+            "..",
+            ".",
+            "a/b",
+            "a\\b",
+            "",
+            "x.y",
+            "a b",
+            "../../evil",
+        ] {
+            assert!(!is_valid_session(bad), "should reject {bad:?}");
+            assert!(store.account_cookies_path(bad).is_err());
+            assert!(store.webview_dir(bad).is_err());
+            assert!(store.load_cookies(bad).is_err());
+        }
+        assert!(is_valid_session("default"));
+        assert!(is_valid_session("douyin-account-0123456789abcdef"));
+        assert!(is_valid_session("ok_session-1"));
+
+        // accounts.json 中的恶意 session 在加载/清洗时被丢弃。
+        let malicious = Accounts {
+            current: "../accounts".into(),
+            list: vec![
+                account("../accounts", "1", "SEC1", "evil"),
+                account("ok-session_1", "2", "SEC2", "ok"),
+            ],
+        };
+        let valid = malicious.clone().valid();
+        assert_eq!(valid.list.len(), 1);
+        assert_eq!(valid.list[0].session, "ok-session_1");
+        assert_eq!(valid.current, "ok-session_1");
+
+        // 公开 store API 拒绝写入/操作非法会话名。
+        let mut accs = Accounts {
+            current: "ok-session_1".into(),
+            list: vec![account("ok-session_1", "2", "SEC2", "ok")],
+        };
+        assert!(store.save_accounts(&malicious).is_err());
+        assert!(store
+            .upsert(
+                &mut accs,
+                account("../evil", "3", "SEC3", "evil"),
+                &sample_cookies("x"),
+            )
+            .is_err());
+        assert!(store.switch(&mut accs, "../accounts").is_err());
+        assert!(store.remove(&mut accs, "../accounts").is_err());
+        assert_eq!(accs.list.len(), 1);
+        assert!(!dir.join("accounts.json.tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remove_unknown_session_is_rejected_without_touching_files() {
+        let dir = temp_dir("remove-unknown");
+        let store = AccountStore::new(&dir);
+        let mut accs = Accounts::default();
+        let s1 = accs.new_session();
+        store
+            .upsert(
+                &mut accs,
+                account(&s1, "1", "SEC1", "one"),
+                &sample_cookies("c1"),
+            )
+            .unwrap();
+
+        // 不在账号列表中的会话（文件可能存在）：remove 拒绝且不删除任何文件。
+        let ghost = "ghost-session";
+        let ghost_cookie = store.account_cookies_path(ghost).unwrap();
+        write_private(&ghost_cookie, b"[]").unwrap();
+        let ghost_dir = store.webview_dir(ghost).unwrap();
+        std::fs::create_dir_all(&ghost_dir).unwrap();
+
+        assert!(store.remove(&mut accs, ghost).is_err());
+        assert!(ghost_cookie.exists());
+        assert!(ghost_dir.is_dir());
+        assert_eq!(accs.list.len(), 1);
+        assert_eq!(accs.current, s1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

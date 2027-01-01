@@ -419,6 +419,17 @@ fn login_target_session(accounts: &Accounts, add_account: bool) -> String {
     }
 }
 
+/// 启动校验结果是否仍适用于当前账号状态：会话、账号代次一致且无登录进行中。
+fn startup_outcome_applies(
+    outcome_session: &str,
+    outcome_generation: u64,
+    current_session: &str,
+    current_generation: u64,
+    login_busy: bool,
+) -> bool {
+    !login_busy && outcome_session == current_session && outcome_generation == current_generation
+}
+
 fn is_auth_expired_api_error(e: &ApiError) -> bool {
     matches!(
         e,
@@ -549,7 +560,7 @@ type FeedRx = Receiver<(Result<Vec<FeedItem>, String>, bool)>;
 type DetailRx = Receiver<(String, Result<FeedItem, String>, bool)>;
 type WarmRx = Receiver<Result<WarmSlot, String>>;
 type AccountTaskRx = Receiver<AccountTask>;
-type StartupRx = Receiver<(String, StartupOutcome)>;
+type StartupRx = Receiver<(String, u64, StartupOutcome)>;
 
 struct LoginPayload {
     uid: String,
@@ -661,6 +672,9 @@ struct CoreState {
     accounts: Accounts,
     logged_in_profile: Option<AccountView>,
     login_busy: bool,
+    /// 账号状态代次：每次账号变更（登录/导入成功、切换/删除/退出、启动校验刷新）递增，
+    /// 用于丢弃过期的启动校验结果。
+    account_generation: u64,
     /// 当前账号 Cookie 请求头快照（无账号为 `None`），供抓取线程克隆使用。
     api_cookie_snapshot: Option<String>,
     account_rx: Option<AccountTaskRx>,
@@ -724,6 +738,7 @@ impl CoreState {
             accounts,
             logged_in_profile,
             login_busy: false,
+            account_generation: 0,
             api_cookie_snapshot,
             account_rx: None,
             startup_rx: None,
@@ -793,6 +808,11 @@ impl CoreState {
         let _ = self.evt_tx.send(CoreEvent::LoginState { busy, message });
     }
 
+    /// 账号状态发生变更（登录/导入成功、切换/删除/退出、启动校验刷新）时递增代次。
+    fn bump_account_generation(&mut self) {
+        self.account_generation = self.account_generation.wrapping_add(1);
+    }
+
     /// 带 Cookie 的读取请求失败时提示重登（不改变内部登录状态）。
     fn send_login_hint(&self, message: &str) {
         if !self.login_busy {
@@ -810,14 +830,20 @@ impl CoreState {
             return;
         }
         let session = login_target_session(&self.accounts, add_account);
+        let webview_dir = match self.account_store.webview_dir(&session) {
+            Ok(dir) => dir,
+            Err(_) => {
+                self.set_login_state(false, Some("登录窗口启动失败，请重试".to_string()));
+                return;
+            }
+        };
         self.set_login_state(true, Some(MSG_LOGIN_QR_BUSY.to_string()));
-        let store = self.account_store.clone();
         let session_thread = session.clone();
         let (tx, rx) = mpsc::channel::<AccountTask>();
         let spawned = thread::Builder::new()
             .name("mydouyin-login".to_string())
             .spawn(move || {
-                let result = login_interactive(&store.webview_dir(&session_thread), LOGIN_TIMEOUT)
+                let result = login_interactive(&webview_dir, LOGIN_TIMEOUT)
                     .map(|res| LoginPayload {
                         uid: res.uid,
                         sec_uid: res.sec_uid,
@@ -878,6 +904,7 @@ impl CoreState {
         match self.account_store.switch(&mut updated, session) {
             Ok(()) => {
                 self.accounts = updated;
+                self.bump_account_generation();
                 self.sync_logged_in_profile();
                 self.refresh_cookie_snapshot();
                 self.emit_accounts();
@@ -900,6 +927,7 @@ impl CoreState {
         match self.account_store.remove(&mut updated, session) {
             Ok(_) => {
                 self.accounts = updated;
+                self.bump_account_generation();
                 self.sync_logged_in_profile();
                 self.refresh_cookie_snapshot();
                 self.emit_accounts();
@@ -923,6 +951,7 @@ impl CoreState {
         match self.account_store.logout(&mut updated) {
             Ok(()) => {
                 self.accounts = updated;
+                self.bump_account_generation();
                 self.sync_logged_in_profile();
                 self.refresh_cookie_snapshot();
                 self.emit_accounts();
@@ -958,6 +987,7 @@ impl CoreState {
         match self.account_store.upsert(&mut updated, account, cookies) {
             Ok(_dropped) => {
                 self.accounts = updated;
+                self.bump_account_generation();
                 self.sync_logged_in_profile();
                 self.refresh_cookie_snapshot();
                 self.emit_accounts();
@@ -1044,8 +1074,9 @@ impl CoreState {
             return;
         };
         let session = self.accounts.current.clone();
+        let generation = self.account_generation;
         let cfg = self.config_dir.clone();
-        let (tx, rx) = mpsc::channel::<(String, StartupOutcome)>();
+        let (tx, rx) = mpsc::channel::<(String, u64, StartupOutcome)>();
         let spawned = thread::Builder::new()
             .name("mydouyin-login-check".to_string())
             .spawn(move || {
@@ -1055,7 +1086,7 @@ impl CoreState {
                     Ok(None) => StartupOutcome::Invalid,
                     Err(_) => StartupOutcome::Inconclusive,
                 };
-                let _ = tx.send((session, outcome));
+                let _ = tx.send((session, generation, outcome));
             });
         if spawned.is_ok() {
             self.startup_rx = Some(rx);
@@ -1067,9 +1098,9 @@ impl CoreState {
             return;
         };
         match rx.try_recv() {
-            Ok((session, outcome)) => {
+            Ok((session, generation, outcome)) => {
                 self.startup_rx = None;
-                self.handle_startup_outcome(session, outcome);
+                self.handle_startup_outcome(session, generation, outcome);
             }
             Err(TryRecvError::Empty) => {}
             Err(TryRecvError::Disconnected) => {
@@ -1078,8 +1109,19 @@ impl CoreState {
         }
     }
 
-    fn handle_startup_outcome(&mut self, session: String, outcome: StartupOutcome) {
-        if session != self.accounts.current || self.login_busy {
+    fn handle_startup_outcome(
+        &mut self,
+        session: String,
+        generation: u64,
+        outcome: StartupOutcome,
+    ) {
+        if !startup_outcome_applies(
+            &session,
+            generation,
+            &self.accounts.current,
+            self.account_generation,
+            self.login_busy,
+        ) {
             return;
         }
         match outcome {
@@ -1101,6 +1143,7 @@ impl CoreState {
                 };
                 if updated != *existing {
                     self.accounts.list[idx] = updated;
+                    self.bump_account_generation();
                     if let Err(e) = self.account_store.save_accounts(&self.accounts) {
                         let _ = self
                             .evt_tx
@@ -1121,6 +1164,7 @@ impl CoreState {
         match self.account_store.logout(&mut updated) {
             Ok(()) => {
                 self.accounts = updated;
+                self.bump_account_generation();
                 self.sync_logged_in_profile();
                 self.refresh_cookie_snapshot();
                 self.emit_accounts();
@@ -2817,6 +2861,17 @@ mod tests {
         // 空 sec_uid 回退为 uid（兼容旧账号/资料缺字段）。
         let (next5, _) = apply_login_success(&empty, "s9", "77", "", "n", "");
         assert_eq!(next5.list[0].sec_uid, "77");
+    }
+
+    #[test]
+    fn startup_outcome_applies_only_for_current_generation_and_session() {
+        assert!(startup_outcome_applies("s1", 3, "s1", 3, false));
+        // 账号变更后捕获的旧代次结果必须丢弃（例如用户重新导入/重扫同一会话后旧 Invalid 到达）。
+        assert!(!startup_outcome_applies("s1", 2, "s1", 3, false));
+        // 会话不一致（启动校验期间切换了账号）。
+        assert!(!startup_outcome_applies("s1", 3, "s2", 3, false));
+        // 登录/导入进行中不应用启动校验结果。
+        assert!(!startup_outcome_applies("s1", 3, "s1", 3, true));
     }
 
     #[test]

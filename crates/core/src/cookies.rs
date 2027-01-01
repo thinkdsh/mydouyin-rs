@@ -106,6 +106,11 @@ fn valid_cookie_name(name: &str) -> bool {
         .all(|b| !(b <= 0x20 || b >= 0x7f || b == b';' || b == b'=' || b == b','))
 }
 
+/// Cookie 值不允许包含 CR/LF 及其它控制字符（防止请求头注入）。
+fn valid_cookie_value(value: &str) -> bool {
+    !value.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
 fn normalize_domain(raw: &str) -> Option<String> {
     let d = raw.trim().to_ascii_lowercase();
     if d.is_empty() || d == "douyin.com" || d == ".douyin.com" {
@@ -170,6 +175,10 @@ fn normalize_json_cookies(items: Vec<JsonCookie>) -> Vec<Cookie> {
         if !valid_cookie_name(&name) {
             continue;
         }
+        let value = it.value.trim().to_string();
+        if !valid_cookie_value(&value) {
+            continue;
+        }
         let Some(domain) = normalize_domain(&it.domain) else {
             continue;
         };
@@ -189,7 +198,7 @@ fn normalize_json_cookies(items: Vec<JsonCookie>) -> Vec<Cookie> {
             .unwrap_or(0);
         let cookie = Cookie {
             name,
-            value: it.value.trim().to_string(),
+            value,
             domain,
             path,
             expires,
@@ -614,6 +623,24 @@ mod tests {
         assert_eq!(cs[2].expires, 1_700_000_001);
         assert_eq!(cs[3].domain, ".douyin.com");
         assert_eq!(cs[3].path, "/");
+    }
+
+    #[test]
+    fn json_rejects_control_chars_in_values() {
+        // 含 CR/LF 的 sessionid 被丢弃，只剩其它 Cookie → 缺 sessionid。
+        let raw = r#"[{"name":"sessionid","value":"x\r\nInjected: 1","domain":".douyin.com"},{"name":"ttwid","value":"tt","domain":".douyin.com"}]"#;
+        assert_eq!(parse_import(raw), Err(CookieImportError::MissingSessionid));
+
+        // 其它 Cookie 值含控制字符被过滤，不影响合法条目。
+        let raw = r#"{"cookies":[
+            {"name":"sessionid","value":"sess","domain":".douyin.com"},
+            {"name":"bad","value":"x\r\nInjected: 1","domain":".douyin.com"},
+            {"name":"ctrl","value":"a\u0000b","domain":".douyin.com"},
+            {"name":"ttwid","value":"tt","domain":".douyin.com"}
+        ]}"#;
+        let cs = parse_import(raw).unwrap();
+        assert_eq!(names(&cs), vec!["sessionid", "ttwid"]);
+        assert_eq!(cookie_header(&cs), "sessionid=sess; ttwid=tt");
     }
 
     #[test]

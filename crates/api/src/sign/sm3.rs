@@ -15,7 +15,7 @@ pub fn sm3(msg: &[u8]) -> [u8; 32] {
     let p1 = |x: u32| x ^ x.rotate_left(15) ^ x.rotate_left(23);
     let mut state = IV;
 
-    for block in padded.chunks_exact(64) {
+    for block in padded.as_chunks::<64>().0 {
         let mut w = [0u32; 68];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([

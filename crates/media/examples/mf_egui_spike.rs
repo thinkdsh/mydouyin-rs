@@ -138,7 +138,7 @@ fn run_decode_only(
     let mut last_pts = 0i64;
     let t0 = Instant::now();
     let mut sample_stats: Option<(f32, f32)> = None;
-    while max_frames.map_or(true, |n| frames < n) {
+    while max_frames.is_none_or(|n| frames < n) {
         match dec.read_frame()? {
             Some(f) => {
                 if first_pts.is_none() {
@@ -421,7 +421,7 @@ impl eframe::App for SpikeApp {
                 let ready = self.frames_shown >= 10
                     || self
                         .first_frame_at
-                        .map_or(false, |t| t.elapsed() > Duration::from_millis(2500));
+                        .is_some_and(|t| t.elapsed() > Duration::from_millis(2500));
                 if ready {
                     self.shot_requested = true;
                     let done = self.shot_done.clone();

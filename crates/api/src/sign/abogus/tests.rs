@@ -34,14 +34,14 @@ fn decode(sig: &str) -> ([u8; FIELD_COUNT], String, i64) {
     let ver = &plain[..8];
     let frame = &plain[8..];
     let mut un = Vec::new();
-    let full = frame.len() - frame.len() % 4;
-    for g in frame[..full].chunks_exact(4) {
+    let (blocks, tail) = frame.as_chunks::<4>();
+    for g in blocks {
         for i in 0..3 {
             un.push(g[i] & DATA_MASKS[i] | g[3] & NOISE_MASKS[i]);
         }
     }
     // 明文长度非 3 的倍数时，尾部 1~2 字节由 expandNoise 原样写出。
-    un.extend_from_slice(&frame[full..]);
+    un.extend_from_slice(tail);
     let mut fields = [0u8; FIELD_COUNT];
     for (i, &n) in FIELD_ORDER.iter().enumerate() {
         fields[n] = un[i];
@@ -49,6 +49,13 @@ fn decode(sig: &str) -> ([u8; FIELD_COUNT], String, i64) {
     let info_len = fields[79] as usize | (fields[80] as usize) << 8;
     let tail_len = fields[84] as usize | (fields[85] as usize) << 8;
     let end = FIELD_ORDER.len() + info_len + tail_len;
+    // expandNoise 在明文长度 % 3 == 2 且末字节（校验和）为 0 时会丢弃该 0 字节；
+    // 此时按字段声明的明文长度补回末尾 0（被丢弃的只可能是这个尾随 0）。
+    let expected_len = end + 1;
+    if un.len() + 1 == expected_len {
+        un.push(0);
+    }
+    assert_eq!(un.len(), expected_len, "plain length");
     let mut sum = 0u8;
     for &b in ver {
         sum ^= b;
@@ -142,7 +149,8 @@ fn matches_go_reference_vectors() {
         }
 
         let ours_sig = sg.sign_at(query, body, now);
-        assert_eq!(ours_sig.len(), sig.len(), "vector {i} length");
+        // 签名长度可因 expandNoise 丢弃末尾为 0 的校验和字节而相差 4 个 base64 字符，
+        // 故不做长度相等断言，改为解码后逐字段比较确定性字段（Go 对拍）。
         let (ours, ours_info, ours_now) = decode(&ours_sig);
         assert_eq!(ours_info, bi);
         assert_eq!(ours_now, now);

@@ -321,10 +321,7 @@ impl MfDecoder {
                 st.format,
             );
             self._context.Unmap(&st.texture, 0);
-            match result {
-                Ok(rgba) => (rgba, true),
-                Err(e) => return Err(e),
-            }
+            (result?, true)
         } else {
             // 非 DXGI 缓冲（可能是软件解码回退）：按 RGB32/NV12 连续内存读取
             let mut data: *mut u8 = std::ptr::null_mut();
@@ -340,10 +337,7 @@ impl MfDecoder {
             };
             let result = convert_surface(slice.as_ptr(), w * 4, h, w, h, format);
             buffer.Unlock()?;
-            match result {
-                Ok(rgba) => (rgba, false),
-                Err(e) => return Err(e),
-            }
+            (result?, false)
         };
 
         Ok(VideoFrame {

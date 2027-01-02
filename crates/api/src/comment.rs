@@ -496,6 +496,58 @@ pub fn parse_published_comment(body: &[u8]) -> Result<PublishedComment, ApiError
     }
 }
 
+/// 解析发布响应中的完整评论对象（参考 Go `PublishedComment`：直接用返回的 `comment`
+/// 构造完整 `Comment` 供本地插入列表；缺失字段用草稿兜底，不额外重拉列表）。
+pub fn parse_published_full_comment(
+    body: &[u8],
+    fallback_text: &str,
+    fallback_reply_to: &str,
+    fallback_reply_to_reply_id: &str,
+) -> Result<Comment, ApiError> {
+    let meta = parse_published_comment(body)?;
+    let root: Value = serde_json::from_slice(body)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let mut cm = if let Some(c) = root.get("comment").filter(|v| v.is_object()) {
+        parse_comment(c)
+    } else {
+        Comment {
+            id: meta.id,
+            text: meta.text.clone(),
+            author: String::new(),
+            author_sec_uid: String::new(),
+            avatar: String::new(),
+            reply_to: String::new(),
+            reply_to_sec_uid: String::new(),
+            reply_to_reply_id: String::new(),
+            likes: 0,
+            replies: 0,
+            created_at: 0,
+            liked: false,
+            pics: Vec::new(),
+        }
+    };
+    if cm.text.is_empty() {
+        cm.text = if meta.text.is_empty() {
+            fallback_text.to_string()
+        } else {
+            meta.text
+        };
+    }
+    if cm.created_at <= 0 {
+        cm.created_at = now;
+    }
+    if cm.reply_to.is_empty() {
+        cm.reply_to = fallback_reply_to.to_string();
+    }
+    if cm.reply_to_reply_id.is_empty() {
+        cm.reply_to_reply_id = fallback_reply_to_reply_id.to_string();
+    }
+    Ok(cm)
+}
+
 /// 发布请求的 URL 查询与 fetchInit JS 片段（参考 Go `reqPrefix`）。
 ///
 /// `cookie_lookup_js=true` 时在页面内读取 `document.cookie` 动态拼 `msToken/webid/verifyFp/fp`
@@ -1293,5 +1345,28 @@ mod tests {
         ] {
             assert!(!js.contains(banned), "resend js must not contain {banned}");
         }
+    }
+}
+
+#[cfg(test)]
+mod published_full_tests {
+    use super::*;
+
+    #[test]
+    fn published_full_comment_parses_user_time_and_fallbacks() {
+        let body = r#"{"status_code":0,"comment":{"cid":"c123","text":"hello","user":{"nickname":"小明","sec_uid":"sec1","avatar_thumb":{"url_list":["https://p1.example/a.jpg"]}},"digg_count":2,"create_time":0}}"#;
+        let cm = parse_published_full_comment(body.as_bytes(), "fallback", "", "").unwrap();
+        assert_eq!(cm.id, "c123");
+        assert_eq!(cm.text, "hello");
+        assert_eq!(cm.author, "小明");
+        assert_eq!(cm.likes, 2);
+        assert!(cm.created_at > 0);
+
+        // 服务端只回 status_code/无 comment 对象时用草稿文本兜底
+        let body2 = r#"{"status_code":0}"#;
+        let cm2 = parse_published_full_comment(body2.as_bytes(), "草稿内容", "楼主", "r1").unwrap();
+        assert_eq!(cm2.text, "草稿内容");
+        assert_eq!(cm2.reply_to, "楼主");
+        assert_eq!(cm2.reply_to_reply_id, "r1");
     }
 }

@@ -200,6 +200,8 @@ PRD §8 M2 退出标准：**所有写操作经签名页成功；重启保持登�
 
 ## 7. 待人工确认清单（精确命令与步骤；未执行不标通过）
 
+> **最新状态（2027-01-02 人工多轮验收后）**：部分条目已由用户真实账号手动实测通过或部分通过，结果与仍待确认项已单独记录在 **§7.10**；以下 7.1–7.9 原始步骤清单保留为后续补测脚本，其未勾选状态不覆盖 §7.10 已记录的实测结论。
+
 > 所有检查项默认未勾选；请真实登录账号（可使用测试账号/小号）按顺序执行，并在实际结果后记录“通过/失败/未触发”。真实写操作会修改账号状态：可逆操作（点赞/收藏/关注）请执行取消恢复；发出的评论/弹幕/图片评论不会自动删除，请自行在抖音端删除或使用测试内容。
 
 准备：
@@ -328,6 +330,30 @@ rm -rf "$TEMP/mydouyin-m2-manual"
 - [ ] 参考机（i5-8250U/8 线程）CPU 实测、2 小时混合操作稳定性（M4 范围）。
 - [ ] 远程 CI：push 后观察 GitHub Actions `CI` workflow 的 fmt/clippy/test/check 四个步骤（当前未运行）。
 
+### 7.10 人工实测记录（2027-01-02 真实账号多轮手动验收）
+
+测试环境：release `mydouyin-rs.exe --config-dir "$TEMP/mydouyin-m2-manual"`，真实账号 Cookie 导入登录态，WebView2 Runtime 159.x，Windows 11。全部由用户手动操作与确认；自动探针只做 `prepare_write`/`page_get`（GET 读取）与页内 `signingReady` 检查，未自动执行任何真实写接口或发帖。
+
+**已由用户实测通过**：
+- 重启保持登录与 Cookie 持久化：同一配置目录跨 5 次以上重启保持登录；推入 Cookie 设置持久过期（`SetExpires`）前 WebView2 宿主销毁即丢登录 Cookie，修复后重建 Cookie 仍保留。
+- 顶层评论发布（含冷启动首次签名页准备）与发布后展示：新评论从发布响应完整 `comment` 对象本地插入列表顶部，连续发布多条不会互相覆盖，同视频点击「刷新」后仍保留（此前 `insert_ids` 重拉导致第二条覆盖第一条、刷新后消失已消除）。
+- 楼中楼回复发布与「展开回复」：用户确认「回复没得问题」「展开回复没得问题」。楼中楼读取与 Captcha 验证共用同一个常驻完整抖音页（`/user/self`），验证通过后只隐藏窗口、重试在同一页执行，此前“反复自动弹/关验证窗”的现象已消除。
+- 最终回归结论：用户在 2027-01-02 最后一轮反馈「功能正常了」。
+
+**已验证但未走完全部细节（部分确认）**：
+- 安全验证（Captcha）：测试中真实触发过人机验证，用户手动完成后后续展开回复/发布可正常进行；验证流程的被动续接只覆盖非评论写与页内读取（评论 Captcha 按设计返回 `ManualRetry` 由用户重新点发送，绝不自动重发）。**Passport 短信/扫码二次身份验证本轮未专项触发**，仍待人工确认（§7.8）。
+- 互动写（点赞/收藏/关注/弹幕发送）：早期轮次修复 Cookie 持久化与写宿主复用后未再报告报错，但用户本轮重点验收评论与楼中楼，未逐项按「点赞→取消、收藏→取消、关注→取关」复核，保留 §7.3 补测项。
+
+**仍待人工确认（未执行，不写成通过）**：
+- 三种 Cookie 导入格式 UI 专项导入、多账号扫码添加/切换/删除/退出（§7.2）；带图评论真实 ImageX 上传（§7.5）；抓包确认 Rust 直连 HTTP 无写请求（§7.6，代码/单测层面仍成立）；Passport 真实触发与续接（§7.8）；强制 1080P 30 分钟 soak 等性能指标（`PERFORMANCE.md` §4）。
+
+**本轮修复要点与验证证据**：
+- `write_page.rs`：写宿主改为 800×900 非零视口、`IsVisible=true`（外层 HWND `SW_HIDE` 隐藏），直接一次加载 `/user/self`，去掉 `/robots.txt` + `document.write` 轻量页中转；`SIGN_PAGE_READY_JS` 与写脚本内 `WAIT_FOR_SIGNING_JS` 兼容线上 `ucSecureConsumerSDK.getStatus().state == "skipped"`（需 `window.securitySDK` 为 object，现代抖音由 `securitySDK` 接管）与 `document.readyState !== "loading"`（实测 `bdms`/`DTraitSDK` 已就绪时页面常停在 `interactive`）；`WebHost` 原生拦截 `media`/`douyinvod.com`/`pull-` 视频流。
+- 命令队列超时一致性：`WritePageHost` 命令加信封（绝对截止时间 + 取消标记），调用方超时后出队命令直接丢弃不执行（写 JS 绝不补发，`Close` 除外）；`Cmd::Eval` 为 JS 预留完整 `timeout`，剩余不足时不启动写 JS；`ensure_write_ready` 各轮共享同一 33s 预算收口（不再 2×20s 超外层 35s）。
+- `prepare_write` 失败（写 JS 尚未发出）归为 `NotSigned`（可重试），不再误报 `抖音网页操作失败：等待抖音网页超时`。
+- 弹幕满轨跳过叠画，轨道数按视频高度 3–8 动态计算。
+- 验证结果：独立代码审查 1 轮（1 Important + 2 Minor 已修复并回归测试）；`cargo clippy --workspace --all-targets -- -D warnings` 零告警；`cargo test --workspace` **350 项全部通过**；真实只读探针 `prepare_write` 冷加载约 10.2s 成功、热复用 114–167ms、页内 `signingReady=true`、12s 闲置重建后同样成功。
+
 ## 8. 复现命令汇总
 
 ```bash
@@ -367,7 +393,7 @@ cargo run -p mydouyin-core --example verify_probe -- --config-dir "$TEMP/mydouyi
 
 ## 9. 诚实性声明
 
-- 本报告未执行任何真实账号写操作/真实验证流程/真实重启登录人工验收；所有此类条目均已标记 `待人工确认`，检查清单未勾选。终审修复轮仅实现验证协议/流程并做 mock 与本地测试，真实 `PassportVerifyJS`/Captcha 页面交互走通仍待人工。
+- 自动化 SDD 阶段未执行真实账号写操作；2027-01-02 由用户本人手动完成了多轮真实账号验收（实测通过项、部分确认项与仍待确认项已如实分开记录在 **§7.10**，未把未测项写成通过）。
 - mock、纯状态机、协议构造、本地假 ImageX 网关、真实 WebView2 宿主探针（仅 `prepare_write`/`page_get`/Cookie 读写/闲置重建，无写操作）分别标注证据来源，未互相冒充。
 - 测试数、冒烟数据均来自 2027-01-02 本地实际执行（见 §3）；未测量的性能指标保持 `待人工确认`（见 `PERFORMANCE.md`）。
 - `.superpowers` 过程报告不纳入提交；本报告与 `README.md`/`PERFORMANCE.md` 纳入 Task 10 本地提交（未 push）。

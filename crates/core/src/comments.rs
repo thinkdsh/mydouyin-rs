@@ -37,6 +37,11 @@ pub struct CommentState {
     pub emojis: Vec<Emoji>,
     pub emojis_loaded: bool,
     pub like_pending: HashSet<String>,
+    /// 当前视频本次会话内本地插入的新发布评论：同视频刷新/重拉第一页时保留在顶部，
+    /// 避免服务端尚未索引的新评论被分页覆盖；切换到其它视频时清空。
+    pub published_local: Vec<Comment>,
+    /// 本次会话内本地插入过的楼中楼回复 ID（首屏合并时只保留这些本地条目，不保留旧分页条目）。
+    pub published_reply_ids: HashSet<String>,
 }
 
 /// 评论点赞乐观更新记录（用于写成功/失败回滚的字段级校验）。
@@ -93,8 +98,15 @@ pub fn reset_comments_pending_video(state: &mut CommentState) {
 impl CommentState {
     /// 打开评论面板/切换视频：重置当前视频的评论与回复状态（保留表情缓存）。
     pub fn reset_for_video(&mut self, video_id: &str) {
+        let keep_local = self.video_id == video_id;
         self.video_id = video_id.to_string();
-        self.items.clear();
+        self.items = if keep_local {
+            self.published_local.clone()
+        } else {
+            self.published_local.clear();
+            self.published_reply_ids.clear();
+            Vec::new()
+        };
         self.cursor = 0;
         self.has_more = false;
         self.loading = true;
@@ -107,7 +119,9 @@ impl CommentState {
     pub fn apply_comments_page(&mut self, page: CommentPage, reset: bool) {
         let prev_cursor = if reset { 0 } else { self.cursor };
         if reset {
+            let local = self.published_local.clone();
             self.items.clear();
+            push_unique(&mut self.items, &local);
         }
         push_unique(&mut self.items, &page.comments);
         self.cursor = page.cursor;
@@ -118,16 +132,67 @@ impl CommentState {
 
     /// 应用一页楼中楼回复：`reset=true` 替换第一页，否则追加去重；`has_more` 要求游标前进。
     pub fn apply_replies_page(&mut self, comment_id: &str, page: CommentPage, reset: bool) {
+        let local_ids = self.published_reply_ids.clone();
         let reply = self.replies.entry(comment_id.to_string()).or_default();
         let prev_cursor = if reset { 0 } else { reply.cursor };
         if reset {
-            reply.items.clear();
+            // 只把本地新发布的回复（且尚未出现在服务端本页中的）放在顶部；
+            // 不把已加载的旧分页条目保留在新首页前面导致乱序。
+            let local_only: Vec<Comment> = reply
+                .items
+                .iter()
+                .filter(|c| {
+                    local_ids.contains(&c.id) && !page.comments.iter().any(|p| p.id == c.id)
+                })
+                .cloned()
+                .collect();
+            reply.items = local_only;
         }
         push_unique(&mut reply.items, &page.comments);
         reply.cursor = page.cursor;
         reply.has_more = page.has_more && page.cursor > prev_cursor;
         reply.loading = false;
         reply.error = None;
+    }
+
+    /// 发布成功后把服务端返回的评论本地插入列表/楼中楼顶部（参考 Go `shown(cm)`）：
+    /// 不发起额外重拉，不去重已有同 ID 项；回复同时给顶层父评论的回复数 +1。
+    pub fn add_published_comment(&mut self, comment: Comment, parent_id: Option<&str>) {
+        // 不改动 self.loading / entry.loading：可能有首屏/回复读取仍在途，提前清除 loading
+        // 会放开并发重复加载守卫；在途回包到达时会自行收尾并合并本地新评论。
+        match parent_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "0")
+        {
+            Some(pid) => {
+                if !comment.id.is_empty() {
+                    self.published_reply_ids.insert(comment.id.clone());
+                }
+                let entry = self.replies.entry(pid.to_string()).or_default();
+                let exists =
+                    !comment.id.is_empty() && entry.items.iter().any(|c| c.id == comment.id);
+                if !exists {
+                    entry.items.insert(0, comment);
+                    for c in &mut self.items {
+                        if c.id == pid {
+                            c.replies = c.replies.saturating_add(1);
+                        }
+                    }
+                }
+            }
+            None => {
+                if !comment.id.is_empty()
+                    && !self.published_local.iter().any(|c| c.id == comment.id)
+                {
+                    self.published_local.insert(0, comment.clone());
+                    self.published_local.truncate(20);
+                }
+                if comment.id.is_empty() || !self.items.iter().any(|c| c.id == comment.id) {
+                    self.items.insert(0, comment);
+                }
+                self.error = None;
+            }
+        }
     }
 
     /// 标记某条回复加载失败（首次加载失败保留空列表）。
@@ -532,5 +597,156 @@ mod tests {
         assert!(st.emojis_loaded);
         assert_eq!(st.emojis.len(), 1);
         assert_eq!(st.emojis[0].name, "微笑");
+    }
+}
+
+#[cfg(test)]
+mod published_local_tests {
+    use super::*;
+
+    fn c(id: &str) -> Comment {
+        Comment {
+            id: id.to_string(),
+            text: format!("t-{id}"),
+            author: "me".to_string(),
+            author_sec_uid: String::new(),
+            avatar: String::new(),
+            reply_to: String::new(),
+            reply_to_sec_uid: String::new(),
+            reply_to_reply_id: String::new(),
+            likes: 0,
+            replies: 0,
+            created_at: 100,
+            liked: false,
+            pics: Vec::new(),
+        }
+    }
+
+    fn page(ids: &[&str], cursor: i64, has_more: bool) -> CommentPage {
+        CommentPage {
+            comments: ids.iter().map(|id| c(id)).collect(),
+            cursor,
+            has_more,
+        }
+    }
+
+    #[test]
+    fn two_published_comments_stay_both_and_survive_same_video_refresh() {
+        let mut st = CommentState::default();
+        st.reset_for_video("v1");
+        st.apply_comments_page(page(&["a", "b"], 20, true), true);
+
+        st.add_published_comment(c("p1"), None);
+        st.add_published_comment(c("p2"), None);
+        assert_eq!(
+            st.items.iter().map(|x| x.id.as_str()).collect::<Vec<_>>(),
+            vec!["p2", "p1", "a", "b"]
+        );
+
+        // 同视频刷新（open_comments_for 重置后回来第一页，尚未索引 p1/p2）：本地新评论保留
+        st.reset_for_video("v1");
+        st.apply_comments_page(page(&["x", "a"], 20, true), true);
+        assert_eq!(
+            st.items.iter().map(|x| x.id.as_str()).collect::<Vec<_>>(),
+            vec!["p2", "p1", "x", "a"]
+        );
+        assert_eq!(st.cursor, 20);
+        assert!(st.has_more);
+    }
+
+    #[test]
+    fn switching_video_drops_previous_video_published_local() {
+        let mut st = CommentState::default();
+        st.reset_for_video("v1");
+        st.add_published_comment(c("p1"), None);
+        st.reset_for_video("v2");
+        st.apply_comments_page(page(&["b1"], 10, false), true);
+        assert_eq!(
+            st.items.iter().map(|x| x.id.as_str()).collect::<Vec<_>>(),
+            vec!["b1"]
+        );
+    }
+
+    #[test]
+    fn in_flight_first_page_arriving_after_publish_does_not_wipe_new_comment() {
+        let mut st = CommentState::default();
+        st.reset_for_video("v1");
+        st.add_published_comment(c("p1"), None);
+        st.apply_comments_page(page(&["a", "b"], 20, true), true);
+        assert_eq!(
+            st.items.iter().map(|x| x.id.as_str()).collect::<Vec<_>>(),
+            vec!["p1", "a", "b"]
+        );
+    }
+
+    #[test]
+    fn published_reply_inserts_and_bumps_parent_count_without_duplicate() {
+        let mut st = CommentState::default();
+        st.reset_for_video("v1");
+        st.apply_comments_page(page(&["root"], 5, false), true);
+        st.apply_replies_page("root", page(&["r1"], 8, true), true);
+
+        st.add_published_comment(c("rn"), Some("root"));
+        assert_eq!(st.items[0].replies, 1);
+        assert_eq!(
+            st.replies["root"]
+                .items
+                .iter()
+                .map(|x| x.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["rn", "r1"]
+        );
+        // 再次插入同 ID 不重复、不重复加回复数
+        st.add_published_comment(c("rn"), Some("root"));
+        assert_eq!(st.items[0].replies, 1);
+        assert_eq!(st.replies["root"].items.len(), 2);
+        // 服务端回复第一页随后到达也不覆盖本地新回复
+        st.apply_replies_page("root", page(&["r1", "r2"], 9, true), true);
+        assert_eq!(
+            st.replies["root"]
+                .items
+                .iter()
+                .map(|x| x.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["rn", "r1", "r2"]
+        );
+    }
+
+    #[test]
+    fn add_published_does_not_clobber_in_flight_loading_flags() {
+        let mut st = CommentState {
+            loading: true,
+            ..CommentState::default()
+        };
+        st.add_published_comment(c("p1"), None);
+        assert!(st.loading, "首屏在途 loading 不应被本地插入清掉");
+        st.replies.insert(
+            "root".to_string(),
+            ReplyState {
+                loading: true,
+                ..ReplyState::default()
+            },
+        );
+        st.add_published_comment(c("r1"), Some("root"));
+        assert!(
+            st.replies["root"].loading,
+            "回复在途 loading 不应被本地插入清掉"
+        );
+    }
+
+    #[test]
+    fn replies_reset_does_not_keep_old_page2_items_above_page1() {
+        let mut st = CommentState::default();
+        st.apply_replies_page("root", page(&["r1", "r2"], 2, true), true);
+        st.apply_replies_page("root", page(&["r3"], 3, false), false);
+        st.apply_replies_page("root", page(&["r1", "r2", "rNew"], 3, false), true);
+        assert_eq!(
+            st.replies["root"]
+                .items
+                .iter()
+                .map(|x| x.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["r1", "r2", "rNew"]
+        );
     }
 }

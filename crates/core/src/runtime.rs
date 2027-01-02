@@ -19,8 +19,8 @@ use mydouyin_api::auth::SelfProfile;
 use mydouyin_api::client::DouyinClient;
 use mydouyin_api::comment::{
     build_comment_publish_body, comments_query, parse_comments, parse_emojis,
-    parse_published_comment, parse_replies, replies_query, CommentImage, COMMENTS_PATH, EMOJI_PATH,
-    REPLIES_PATH,
+    parse_published_comment, parse_published_full_comment, parse_replies, replies_query,
+    CommentImage, COMMENTS_PATH, EMOJI_PATH, REPLIES_PATH,
 };
 pub use mydouyin_api::comment::{Comment, CommentPic, Emoji, PublishMention, PublishedComment};
 pub use mydouyin_api::danmaku::Danmaku;
@@ -1149,8 +1149,8 @@ pub fn publish_failure_message(failure: &WriteFailure) -> String {
     }
 }
 
-/// 发布成功后是否需要重载评论区第一页（仅面板打开且当前展示同一视频）。
-pub fn should_reload_comments_after_publish(
+/// 发布成功后是否把新评论写进当前评论列表（仅面板打开且当前展示同一视频）。
+pub fn should_apply_published_to_comments(
     comments_open: bool,
     comments_video_id: &str,
     published_video_id: &str,
@@ -3547,15 +3547,68 @@ impl CoreState {
                     });
                     let _ = self.evt_tx.send(CoreEvent::CommentPublished {
                         video_id: video_id.clone(),
-                        comment: published,
+                        comment: published.clone(),
                     });
-                    if should_reload_comments_after_publish(
+                    let apply_to_panel = should_apply_published_to_comments(
                         self.comments_open,
                         &self.comments.video_id,
                         video_id,
-                    ) {
-                        // 重新加载评论第一页，以便新发布的评论出现在列表中。
+                    );
+                    if !apply_to_panel {
+                        return;
+                    }
+                    if published.id.is_empty() {
                         self.open_comments_for(video_id);
+                        return;
+                    }
+                    let parent_id = draft
+                        .reply_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty() && *v != "0")
+                        .map(str::to_string);
+                    let (reply_to_name, reply_to_reply_id) = match &parent_id {
+                        Some(_) => {
+                            let target = draft
+                                .reply_to_reply_id
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|v| !v.is_empty() && *v != "0")
+                                .map(str::to_string);
+                            let name = target
+                                .as_deref()
+                                .and_then(|tid| self.comments.find_comment(tid, true))
+                                .map(|c| c.author.clone())
+                                .unwrap_or_default();
+                            (name, target.unwrap_or_default())
+                        }
+                        None => (String::new(), String::new()),
+                    };
+                    match parse_published_full_comment(
+                        reply.text.as_bytes(),
+                        &draft.text,
+                        &reply_to_name,
+                        &reply_to_reply_id,
+                    ) {
+                        Ok(full) => {
+                            self.comments
+                                .add_published_comment(full, parent_id.as_deref());
+                            if let Some(pid) = &parent_id {
+                                if let Some(rs) = self.comments.replies.get(pid) {
+                                    let _ = self.evt_tx.send(CoreEvent::Replies {
+                                        comment_id: pid.clone(),
+                                        items: rs.items.clone(),
+                                        has_more: rs.has_more,
+                                        error: None,
+                                    });
+                                }
+                            }
+                            self.emit_comments(false);
+                        }
+                        Err(_) => {
+                            // 响应缺少完整 comment 时回退重拉第一页兜底。
+                            self.open_comments_for(video_id);
+                        }
                     }
                 }
                 Err(msg) => {
@@ -7847,9 +7900,9 @@ mod tests {
         assert!(MSG_COMMENT_PUBLISH_BUSY.contains("正在发布评论"));
 
         // 仅在评论面板打开且展示同一视频时重载第一页。
-        assert!(should_reload_comments_after_publish(true, "v1", "v1"));
-        assert!(!should_reload_comments_after_publish(false, "v1", "v1"));
-        assert!(!should_reload_comments_after_publish(true, "v1", "v2"));
+        assert!(should_apply_published_to_comments(true, "v1", "v1"));
+        assert!(!should_apply_published_to_comments(false, "v1", "v1"));
+        assert!(!should_apply_published_to_comments(true, "v1", "v2"));
     }
 
     fn dm(at_ms: i64, text: &str) -> Danmaku {

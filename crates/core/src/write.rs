@@ -134,6 +134,16 @@ impl Drop for GateGuard<'_> {
     }
 }
 
+/// `prepare_write` 失败的统一归类：此时尚未执行任何写 JS，请求一定没有发出。
+/// 页面关闭保持原关闭提示，其余（含就绪等待超时）归为 `NotSigned`（签名页未就绪可重试），
+/// 不再把 `prepare` 排队/就绪超时包装成 `抖音网页操作失败：等待抖音网页超时`。
+fn prepare_failure(e: WebPageError) -> WriteFailure {
+    match e {
+        WebPageError::Closed => WriteFailure::Web(MSG_PAGE_CLOSED.to_string()),
+        _ => WriteFailure::NotSigned,
+    }
+}
+
 /// 通过签名页发送一次写请求，带交互/后台优先级、重试与结果分类。
 ///
 /// - 登录失效（status_code=8）、签名未就绪（notReady）、身份验证（passport verify）、
@@ -148,8 +158,8 @@ pub fn send_write(
     retry_delay: Duration,
 ) -> Result<WriteReply, WriteFailure> {
     let _guard = gate.lock(req.priority);
-    page.prepare_write()
-        .map_err(|e| WriteFailure::Web(e.to_string()))?;
+    // prepare 阶段尚未发出任何写 JS：失败只代表页面未就绪/可稍后重试，不是“写结果未确认”。
+    page.prepare_write().map_err(prepare_failure)?;
     let url = build_write_endpoint(&req.endpoint, &req.query);
     let js = build_write_js(&url, &req.content_type, &req.body);
     let resend_js = build_resend_js(&url, &req.content_type, &req.body);
@@ -208,8 +218,8 @@ pub fn send_comment_publish(
     body: &str,
 ) -> Result<WriteReply, WriteFailure> {
     let _guard = gate.lock(WritePriority::Interactive);
-    page.prepare_write()
-        .map_err(|e| WriteFailure::Web(e.to_string()))?;
+    // prepare 阶段尚未发出评论发布请求：失败返回未就绪可重试，避免误导为已发出或网页故障。
+    page.prepare_write().map_err(prepare_failure)?;
     let js = comment_publish_js(body);
     let resend_js = comment_resend_js(body);
     let request = WriteRequest::form(
@@ -356,6 +366,7 @@ mod tests {
         scripts: Mutex<Vec<String>>,
         prepares: AtomicUsize,
         fail_prepare: bool,
+        prepare_timeout: bool,
     }
 
     impl MockPage {
@@ -365,6 +376,7 @@ mod tests {
                 scripts: Mutex::new(Vec::new()),
                 prepares: AtomicUsize::new(0),
                 fail_prepare: false,
+                prepare_timeout: false,
             }
         }
 
@@ -385,7 +397,9 @@ mod tests {
 
         fn prepare_write(&self) -> Result<(), WebPageError> {
             self.prepares.fetch_add(1, Ordering::SeqCst);
-            if self.fail_prepare {
+            if self.prepare_timeout {
+                Err(WebPageError::Timeout)
+            } else if self.fail_prepare {
                 Err(WebPageError::Unavailable("prepare failed".into()))
             } else {
                 Ok(())
@@ -508,13 +522,34 @@ mod tests {
     }
 
     #[test]
-    fn prepare_failure_is_web_failure() {
+    fn prepare_failure_is_not_signed_retryable_without_eval() {
         let mut page = MockPage::new(vec![ok_reply()]);
         page.fail_prepare = true;
         let req = like_req(3);
         match send(&page, &req) {
-            Err(WriteFailure::Web(msg)) => assert!(msg.contains("prepare failed")),
-            other => panic!("expected Web failure, got {other:?}"),
+            Err(f @ WriteFailure::NotSigned) => {
+                assert_eq!(
+                    crate::verify::write_failure_message(&f),
+                    "抖音网页签名尚未就绪，请稍后重试"
+                );
+            }
+            other => panic!("expected NotSigned failure, got {other:?}"),
+        }
+        assert_eq!(page.script_count(), 0);
+        assert_eq!(page.prepares.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn prepare_timeout_is_not_signed_and_not_web_timeout_message() {
+        let mut page = MockPage::new(vec![ok_reply()]);
+        page.prepare_timeout = true;
+        let req = like_req(3);
+        match send(&page, &req) {
+            Err(f @ WriteFailure::NotSigned) => {
+                let msg = crate::verify::write_failure_message(&f);
+                assert!(!msg.contains("等待抖音网页超时"), "{msg}");
+            }
+            other => panic!("expected NotSigned failure, got {other:?}"),
         }
         assert_eq!(page.script_count(), 0);
     }
@@ -906,12 +941,12 @@ mod tests {
     }
 
     #[test]
-    fn comment_publish_prepare_failure_is_web_without_eval() {
+    fn comment_publish_prepare_failure_is_not_signed_without_eval() {
         let mut page = MockPage::new(vec![publish_ok_raw()]);
         page.fail_prepare = true;
         match publish(&page, "aweme_id=v1&text=hi") {
-            Err(WriteFailure::Web(msg)) => assert!(msg.contains("prepare failed")),
-            other => panic!("expected Web failure, got {other:?}"),
+            Err(WriteFailure::NotSigned) => {}
+            other => panic!("expected NotSigned failure, got {other:?}"),
         }
         assert_eq!(page.script_count(), 0);
     }

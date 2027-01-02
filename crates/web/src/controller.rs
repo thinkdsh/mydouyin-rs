@@ -20,16 +20,16 @@ use webview2_com::{
     CreateCoreWebView2EnvironmentCompletedHandler, ExecuteScriptCompletedHandler,
     GetCookiesCompletedHandler,
 };
-use windows::core::{w, Interface, HSTRING, PCWSTR};
+use windows::core::{implement, w, Interface, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{E_POINTER, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::UpdateWindow;
-use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Com::{CoInitializeEx, IStream, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{SetProcessDpiAwareness, PROCESS_PER_MONITOR_DPI_AWARE};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, PeekMessageW,
-    PostQuitMessage, RegisterClassW, ShowWindow, TranslateMessage, MSG, PM_REMOVE, SW_SHOW,
-    WM_CLOSE, WM_DESTROY, WM_QUIT, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    PostQuitMessage, RegisterClassW, SetForegroundWindow, ShowWindow, TranslateMessage, MSG,
+    PM_REMOVE, SW_HIDE, SW_SHOW, WM_CLOSE, WM_DESTROY, WM_QUIT, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 
 /// 宿主 WebView2 相关错误。
@@ -209,9 +209,67 @@ impl std::fmt::Debug for WebCookie {
 }
 
 /// WebView2 宿主：持有控制器与 WebView 实例（必须在 UI 线程上使用）。
+/// 账号 Cookie 推入 WebView2 时使用的持久过期时间（30 天）。
+fn cookie_name_is_sensitive(name: &str) -> bool {
+    matches!(
+        name,
+        "sessionid"
+            | "sessionid_ss"
+            | "sid_tt"
+            | "sid_guard"
+            | "sid_ucp_v1"
+            | "ssid_ucp_v1"
+            | "session_tlb_tag"
+            | "passport_mfa_token"
+            | "passport_auth_mix_state"
+            | "passport_assist_user"
+            | "x_tt_token"
+    )
+}
+
+fn persist_cookie_expiry() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+        + 30.0 * 24.0 * 3600.0
+}
+
+/// 拦截隐藏/辅助 WebView2 里的视频与音频流（移植 Go `douyinWebRules`）：
+/// 不拦截时 `<video>` 拉流会把 `document.readyState` 长时间卡在 `interactive`，
+/// 导致写签名页一直等不到 `complete`。只拦 `media` 资源与视频/直播流域名，
+/// 不影响脚本、XHR、二维码与验证码图片。
+#[implement(ICoreWebView2WebResourceRequestedEventHandler)]
+struct MediaBlockHandler {
+    env: ICoreWebView2Environment,
+}
+
+impl ICoreWebView2WebResourceRequestedEventHandler_Impl for MediaBlockHandler_Impl {
+    fn Invoke(
+        &self,
+        _sender: windows::core::Ref<ICoreWebView2>,
+        args: windows::core::Ref<ICoreWebView2WebResourceRequestedEventArgs>,
+    ) -> windows::core::Result<()> {
+        let Some(args) = args.as_ref() else {
+            return Ok(());
+        };
+        unsafe {
+            let empty: Option<&IStream> = None;
+            let response = self.env.CreateWebResourceResponse(
+                empty,
+                403,
+                w!("Blocked"),
+                w!("Content-Type: text/plain"),
+            )?;
+            args.SetResponse(&response)
+        }
+    }
+}
+
 pub struct WebHost {
     controller: ICoreWebView2Controller,
     webview: ICoreWebView2,
+    media_block_token: std::cell::Cell<Option<i64>>,
 }
 
 impl WebHost {
@@ -230,6 +288,7 @@ impl WebHost {
 
         // 2. 取（或创建）按 user data folder 缓存的 WebView2 环境。
         let environment = environment_for(user_data_dir)?;
+        let env_for_block = environment.clone();
 
         // 3. 创建控制器（绑定到父窗口）。
         let controller: ICoreWebView2Controller = {
@@ -272,9 +331,44 @@ impl WebHost {
             }
         }
 
+        // 网络层拦截视频/音频流（Go ContentRules 等价）；过滤器已限定范围，回调里全部 403 拒绝。
+        let media_block_token = unsafe {
+            let mut token: i64 = 0;
+            let filters_ok = webview
+                .AddWebResourceRequestedFilter(w!("*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA)
+                .is_ok()
+                && webview
+                    .AddWebResourceRequestedFilter(
+                        w!("*douyinvod.com*"),
+                        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+                    )
+                    .is_ok()
+                && webview
+                    .AddWebResourceRequestedFilter(
+                        w!("*://pull-*/*"),
+                        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+                    )
+                    .is_ok();
+            if filters_ok {
+                let handler: ICoreWebView2WebResourceRequestedEventHandler =
+                    MediaBlockHandler { env: env_for_block }.into();
+                if webview
+                    .add_WebResourceRequested(&handler, &mut token)
+                    .is_ok()
+                {
+                    Some(token)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+
         Ok(WebHost {
             controller,
             webview,
+            media_block_token: std::cell::Cell::new(media_block_token),
         })
     }
 
@@ -366,6 +460,8 @@ impl WebHost {
             new_cookie.SetIsHttpOnly(cookie.http_only)?;
             if cookie.expires > 0.0 && cookie.expires.is_finite() {
                 let _ = new_cookie.SetExpires(cookie.expires);
+            } else {
+                let _ = new_cookie.SetExpires(persist_cookie_expiry());
             }
             manager.AddOrUpdateCookie(&new_cookie)?;
         }
@@ -399,16 +495,21 @@ impl WebHost {
         let wanted: HashSet<&str> = cookies.iter().map(|(name, _)| name.as_str()).collect();
 
         // 1. 预创建所有新 Cookie：失败时旧 Cookie 尚未被删除，不丢失会话。
+        // WebView2 的会话 Cookie（无 Expires）在宿主重建/闲置销毁后可能丢失；这里给
+        // 从账号存储推入的 Cookie 统一设置持久过期时间，服务端失效仍由后续接口校验兜底。
         let domain = HSTRING::from(".douyin.com");
         let path = HSTRING::from("/");
+        let persist_until = persist_cookie_expiry();
         let mut prepared = Vec::with_capacity(cookies.len());
         for (name, value) in cookies {
+            let http_only = cookie_name_is_sensitive(name.as_str());
             let name = HSTRING::from(name.as_str());
             let value = HSTRING::from(value.as_str());
             let cookie = unsafe { manager.CreateCookie(&name, &value, &domain, &path)? };
             unsafe {
-                cookie.SetIsHttpOnly(true)?;
+                cookie.SetIsHttpOnly(http_only)?;
                 cookie.SetIsSecure(true)?;
+                let _ = cookie.SetExpires(persist_until);
             }
             prepared.push(cookie);
         }
@@ -459,6 +560,11 @@ impl WebHost {
 
     /// 关闭控制器，销毁 WebView2 浏览器进程关联。
     pub fn close(&self) {
+        if let Some(token) = self.media_block_token.take() {
+            unsafe {
+                let _ = self.webview.remove_WebResourceRequested(token);
+            }
+        }
         unsafe {
             let _ = self.controller.Close();
         }
@@ -563,6 +669,14 @@ pub(crate) fn show_window(hwnd: HWND) {
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = UpdateWindow(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+/// 隐藏外层窗口但保留 WebView2 页面存活（验证通过后留在同一页面继续读取）。
+pub(crate) fn hide_window(hwnd: HWND) {
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_HIDE);
     }
 }
 

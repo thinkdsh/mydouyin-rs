@@ -1,14 +1,15 @@
 //! 隐藏签名页宿主：专用 STA 线程 + 异步 JS 桥，实现 `mydouyin_api::web::WebPage`。
 //!
-//! - 线程内按需创建 0x0 隐藏窗口与不可见 WebView2（同一 `user_data_dir` 共享环境），
-//!   注入官方签名脚本页（`READ_SIGN_PAGE_HTML`）并等待完整就绪条件稳定 500ms；
+//! - 线程内按需创建 800x900 窗口（WebView2 保持可见渲染、外层 HWND 隐藏，避免 0x0/不可见页
+//!   节流安全 SDK 与 rAF），直接加载完整抖音页 `/user/self`（`user_data_dir` 共享环境，拦截视频流），
+//!   等待完整签名就绪条件稳定 500ms；
 //! - 闲置 10 秒自动销毁宿主与窗口，下一条命令到来时重建；
 //! - `execute_script` 不会等待 Promise，因此异步 JS 通过 `window.__mdEval` 标记轮询桥接；
 //! - 可见验证窗（`open_verify_page`）在同一 STA 线程上使用共享环境创建第二个控制器，
 //!   关闭/超时后销毁，不影响已存在的隐藏签名页宿主。
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -22,18 +23,17 @@ use serde::Deserialize;
 use windows::Win32::Foundation::HWND;
 
 use crate::controller::{self, WebCookie, WebError, WebHost};
-use crate::sign_page::{parse_inner_json, PAGE_STATE_JS, READ_SIGN_PAGE_HTML};
+use crate::sign_page::parse_inner_json;
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
-const READY_TIMEOUT: Duration = Duration::from_secs(10);
-const FALLBACK_AFTER: Duration = Duration::from_secs(6);
+const READY_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_VERIFY_TIMEOUT: Duration = Duration::from_secs(180);
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const TICK: Duration = Duration::from_millis(20);
 const CLOSE_WAIT: Duration = Duration::from_secs(5);
 /// 宿主就绪预算中的 WebView2 创建/窗口初始化开销余量（覆盖 `ensure_ready` 轮询
 /// `READY_TIMEOUT` 之外的 `WebHost::create` 与导航准备耗时，防止调用方先于命令超时）。
-const WEBVIEW_INIT_MARGIN: Duration = Duration::from_secs(20);
+const WEBVIEW_INIT_MARGIN: Duration = Duration::from_secs(15);
 /// 可见验证窗口关闭后的清理预算（关闭 WebView2 控制器并销毁窗口）。
 const VERIFY_CLEANUP_MARGIN: Duration = Duration::from_secs(10);
 
@@ -42,8 +42,10 @@ const VERIFY_CLEANUP_MARGIN: Duration = Duration::from_secs(10);
 const SIGN_PAGE_READY_JS: &str = r#"(() => {
   const sdk = window.ucSecureConsumerSDK;
   const st = sdk && typeof sdk.getStatus === 'function' && sdk.getStatus();
-  const ok = document.readyState === 'complete' && !!window.bdms && !!window.DTraitSDK &&
-             (!st || st.state === 'ready');
+  // 现代抖音 securitySDK 接管时 ucSecureConsumerSDK 固定 'skipped'；DOM 非 loading 即可。
+  const ucOk = !st || st.state === 'ready' || (st.state === 'skipped' && typeof window.securitySDK === 'object');
+  const ok = document.readyState !== 'loading' && location.origin === 'https://www.douyin.com' &&
+             !window.__mdSignPage && !!window.bdms && !!window.DTraitSDK && ucOk;
   if (ok) {
     if (!window.__mdSigningSince) window.__mdSigningSince = Date.now();
     return JSON.stringify({ ready: Date.now() - window.__mdSigningSince >= 500, lightweight: false });
@@ -56,7 +58,7 @@ const SIGN_PAGE_READY_JS: &str = r#"(() => {
 /// 页面读取 JS（移植参考实现 `pageFetch` 的等待与验证码 DOM 轮询）。
 /// 占位符 `__URL__` 由 Rust 侧替换为 JSON 字符串字面量。
 const PAGE_GET_JS: &str = r##"const url = __URL__;
-for (const start = Date.now(); document.readyState !== "complete" || !window.bdms;) {
+for (const start = Date.now(); document.readyState === "loading" || !window.bdms;) {
   if (Date.now() - start >= 8000) throw new Error("抖音网页还没准备好，请稍后重试");
   await new Promise(resolve => setTimeout(resolve, 100));
 }
@@ -145,9 +147,46 @@ enum Cmd {
     },
 }
 
+/// 命令信封：携带调用方绝对截止时间与取消标记。
+///
+/// 所有命令在一条 STA 线程串行执行，排在慢命令（或最长 180s 的验证流程）后面的命令
+/// 会在队列里消耗调用方预算。调用方超时后必须把 `cancelled` 置位，出队时若已取消或
+/// 超过截止时间则直接跳过不执行——尤其是写 `Eval`，绝不能出现“调用方已报超时，
+/// 页面稍后仍把写请求发出去”的情况（`Close` 永远执行，确保宿主可关闭）。
+struct Envelope {
+    cmd: Cmd,
+    deadline: Instant,
+    cancelled: Arc<AtomicBool>,
+}
+
+fn should_skip_envelope(
+    cmd: &Cmd,
+    deadline: Instant,
+    cancelled: &AtomicBool,
+    now: Instant,
+) -> bool {
+    if matches!(cmd, Cmd::Close { .. }) {
+        return false;
+    }
+    cancelled.load(Ordering::SeqCst) || now >= deadline
+}
+
+fn cmd_kind(cmd: &Cmd) -> &'static str {
+    match cmd {
+        Cmd::Eval { .. } => "eval",
+        Cmd::Prepare { .. } => "prepare",
+        Cmd::PageGet { .. } => "page_get",
+        Cmd::OpenVerify { .. } => "open_verify",
+        Cmd::VerifyFlow { .. } => "verify_flow",
+        Cmd::Cookies { .. } => "cookies",
+        Cmd::WriteCookies { .. } => "write_cookies",
+        Cmd::Close { .. } => "close",
+    }
+}
+
 /// 每账号一个的写签名页宿主（线程安全，命令在专用 STA 线程串行执行）。
 pub struct WritePageHost {
-    cmd_tx: Mutex<Option<Sender<Cmd>>>,
+    cmd_tx: Mutex<Option<Sender<Envelope>>>,
     join: Mutex<Option<JoinHandle<()>>>,
     user_data_dir: PathBuf,
 }
@@ -156,7 +195,7 @@ impl WritePageHost {
     /// 启动专用 STA 线程；线程内按需创建隐藏 0x0 窗口 + 不可见 WebView2（同一
     /// `user_data_dir` 共享环境），闲置 10s 销毁，下一条命令重建。
     pub fn start(user_data_dir: PathBuf) -> Result<Arc<Self>, WebError> {
-        let (tx, rx) = mpsc::channel::<Cmd>();
+        let (tx, rx) = mpsc::channel::<Envelope>();
         let dir = user_data_dir.clone();
         let join = thread::Builder::new()
             .name("mydouyin-write-page".to_string())
@@ -173,10 +212,10 @@ impl WritePageHost {
         &self.user_data_dir
     }
 
-    fn send(&self, cmd: Cmd) -> Result<(), WebPageError> {
+    fn send(&self, env: Envelope) -> Result<(), WebPageError> {
         let guard = self.cmd_tx.lock().unwrap_or_else(|e| e.into_inner());
         match guard.as_ref() {
-            Some(tx) => tx.send(cmd).map_err(|_| WebPageError::Closed),
+            Some(tx) => tx.send(env).map_err(|_| WebPageError::Closed),
             None => Err(WebPageError::Closed),
         }
     }
@@ -187,11 +226,23 @@ impl WritePageHost {
         build: impl FnOnce(Sender<Result<T, WebPageError>>) -> Cmd,
     ) -> Result<T, WebPageError> {
         let (reply, rx) = mpsc::channel();
-        self.send(build(reply))?;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let deadline = Instant::now() + wait;
+        self.send(Envelope {
+            cmd: build(reply),
+            deadline,
+            cancelled: cancelled.clone(),
+        })?;
         match rx.recv_timeout(wait) {
             Ok(res) => res,
-            Err(RecvTimeoutError::Timeout) => Err(WebPageError::Timeout),
-            Err(RecvTimeoutError::Disconnected) => Err(WebPageError::Closed),
+            Err(RecvTimeoutError::Timeout) => {
+                cancelled.store(true, Ordering::SeqCst);
+                Err(WebPageError::Timeout)
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                cancelled.store(true, Ordering::SeqCst);
+                Err(WebPageError::Closed)
+            }
         }
     }
 
@@ -215,7 +266,11 @@ impl WritePageHost {
         let tx = self.cmd_tx.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(tx) = tx {
             let (reply, _rx) = mpsc::channel();
-            let _ = tx.send(Cmd::Close { reply });
+            let _ = tx.send(Envelope {
+                cmd: Cmd::Close { reply },
+                deadline: Instant::now() + MAX_VERIFY_TIMEOUT + CLOSE_WAIT,
+                cancelled: Arc::new(AtomicBool::new(false)),
+            });
         }
     }
 
@@ -223,7 +278,12 @@ impl WritePageHost {
         let tx = self.cmd_tx.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(tx) = tx {
             let (reply, rx) = mpsc::channel();
-            if tx.send(Cmd::Close { reply }).is_ok() {
+            let env = Envelope {
+                cmd: Cmd::Close { reply },
+                deadline: Instant::now() + MAX_VERIFY_TIMEOUT + CLOSE_WAIT,
+                cancelled: Arc::new(AtomicBool::new(false)),
+            };
+            if tx.send(env).is_ok() {
                 match wait {
                     Some(limit) => {
                         let _ = rx.recv_timeout(limit);
@@ -355,13 +415,29 @@ impl WebPage for WritePageHost {
     }
 }
 
-fn run_loop(rx: mpsc::Receiver<Cmd>, user_data_dir: PathBuf) {
+fn run_loop(rx: mpsc::Receiver<Envelope>, user_data_dir: PathBuf) {
     let mut state = HostState::new(user_data_dir);
     loop {
         match rx.recv_timeout(IDLE_TIMEOUT) {
-            Ok(cmd) => {
-                if !handle_cmd(&mut state, cmd) {
+            Ok(env) => {
+                let Envelope {
+                    cmd,
+                    deadline,
+                    cancelled,
+                } = env;
+                let now = Instant::now();
+                let kind = cmd_kind(&cmd);
+                if should_skip_envelope(&cmd, deadline, &cancelled, now) {
+                    eprintln!("page_cmd_skip kind={kind} reason=expired");
+                    continue;
+                }
+                let exec_start = Instant::now();
+                if !handle_cmd(&mut state, cmd, deadline) {
                     break;
+                }
+                let exec_ms = exec_start.elapsed().as_millis();
+                if exec_ms >= 8000 {
+                    eprintln!("page_cmd_slow kind={kind} exec_ms={exec_ms}");
                 }
             }
             Err(RecvTimeoutError::Timeout) => {
@@ -376,7 +452,19 @@ fn run_loop(rx: mpsc::Receiver<Cmd>, user_data_dir: PathBuf) {
     }
 }
 
-fn handle_cmd(state: &mut HostState, cmd: Cmd) -> bool {
+fn remaining_until(deadline: Instant, now: Instant) -> Option<Duration> {
+    deadline
+        .checked_duration_since(now)
+        .filter(|d| !d.is_zero())
+}
+
+/// 就绪阶段预算：比 `host_ready_budget()` 少 2s 余量，保证就绪+后续 Cookie/回包在调用方
+/// `recv_timeout` 前完成，不再出现调用方超时后命令仍在跑、随后又把写请求发出的情况。
+fn ready_exec_budget() -> Duration {
+    host_ready_budget().saturating_sub(Duration::from_secs(2))
+}
+
+fn handle_cmd(state: &mut HostState, cmd: Cmd, deadline: Instant) -> bool {
     match cmd {
         Cmd::Close { reply } => {
             state.shutdown();
@@ -384,15 +472,37 @@ fn handle_cmd(state: &mut HostState, cmd: Cmd) -> bool {
             return false;
         }
         Cmd::Prepare { reply } => {
-            let res = state
-                .ensure_ready()
-                .and_then(|()| state.prepare_douyin_write_cookies());
+            let res = match remaining_until(deadline, Instant::now()) {
+                Some(_) => {
+                    let ready_deadline = deadline.min(Instant::now() + ready_exec_budget());
+                    state.ensure_write_ready(ready_deadline).and_then(|()| {
+                        if remaining_until(deadline, Instant::now()).is_none() {
+                            return Err(WebPageError::Timeout);
+                        }
+                        state.prepare_douyin_write_cookies()
+                    })
+                }
+                None => Err(WebPageError::Timeout),
+            };
             let _ = reply.send(res);
         }
         Cmd::Eval { js, timeout, reply } => {
-            let res = match state.ensure_ready() {
-                Ok(()) => state.eval(&js, timeout),
-                Err(e) => Err(e),
+            let res = match remaining_until(deadline, Instant::now()) {
+                Some(_) => {
+                    // 给 JS 求值预留完整 `timeout`：就绪最多用到 `deadline - timeout`，
+                    // 剩余不足 `timeout` 时不启动写 JS（避免截短预算超时后页内 fetch 仍落库）。
+                    let ready_deadline = deadline
+                        .checked_sub(timeout)
+                        .unwrap_or(deadline)
+                        .min(Instant::now() + ready_exec_budget());
+                    state.ensure_eval_page(ready_deadline).and_then(|()| {
+                        match remaining_until(deadline, Instant::now()) {
+                            Some(left) if left >= timeout => state.eval(&js, timeout),
+                            _ => Err(WebPageError::Timeout),
+                        }
+                    })
+                }
+                None => Err(WebPageError::Timeout),
             };
             let _ = reply.send(res);
         }
@@ -401,7 +511,10 @@ fn handle_cmd(state: &mut HostState, cmd: Cmd) -> bool {
             timeout,
             reply,
         } => {
-            let res = state.page_get(&path_and_query, timeout);
+            let res = match remaining_until(deadline, Instant::now()) {
+                Some(left) => state.page_get(&path_and_query, timeout.min(left), deadline),
+                None => Err(WebPageError::Timeout),
+            };
             let _ = reply.send(res);
         }
         Cmd::OpenVerify {
@@ -409,7 +522,10 @@ fn handle_cmd(state: &mut HostState, cmd: Cmd) -> bool {
             timeout,
             reply,
         } => {
-            let res = state.open_verify(url.as_deref(), timeout);
+            let res = match remaining_until(deadline, Instant::now()) {
+                Some(left) => state.open_verify(url.as_deref(), timeout.min(left)),
+                None => Err(WebPageError::Timeout),
+            };
             let _ = reply.send(res);
         }
         Cmd::VerifyFlow {
@@ -417,15 +533,26 @@ fn handle_cmd(state: &mut HostState, cmd: Cmd) -> bool {
             timeout,
             reply,
         } => {
-            let res = state.run_verify_flow(&mode, timeout);
+            let res = match remaining_until(deadline, Instant::now()) {
+                Some(left) => state.run_verify_flow(&mode, timeout.min(left)),
+                None => Err(WebPageError::Timeout),
+            };
             let _ = reply.send(res);
         }
         Cmd::Cookies { reply } => {
-            let res = state.cookies_impl();
+            let res = if remaining_until(deadline, Instant::now()).is_some() {
+                state.cookies_impl()
+            } else {
+                Err(WebPageError::Timeout)
+            };
             let _ = reply.send(res);
         }
         Cmd::WriteCookies { cookies, reply } => {
-            let res = state.write_cookies_impl(&cookies);
+            let res = if remaining_until(deadline, Instant::now()).is_some() {
+                state.write_cookies_impl(&cookies)
+            } else {
+                Err(WebPageError::Timeout)
+            };
             let _ = reply.send(res);
         }
     }
@@ -438,6 +565,9 @@ struct HostState {
     window: Option<HWND>,
     /// 当前宿主是否已满足签名页完整就绪条件。
     ready: bool,
+    /// 只读 `page_get` 与 Captcha 验证共用的完整抖音首页（平时隐藏窗口保留页面）。
+    read_host: Option<WebHost>,
+    read_window: Option<HWND>,
 }
 
 impl HostState {
@@ -447,6 +577,8 @@ impl HostState {
             host: None,
             window: None,
             ready: false,
+            read_host: None,
+            read_window: None,
         }
     }
 
@@ -457,18 +589,31 @@ impl HostState {
         if let Some(hwnd) = self.window.take() {
             controller::destroy_window(hwnd);
         }
+        self.close_read_host();
         self.ready = false;
     }
 
-    /// 仅创建隐藏窗口与 WebView2（不等待签名页就绪），供 Cookie 读写使用。
+    fn close_read_host(&mut self) {
+        if let Some(host) = self.read_host.take() {
+            host.close();
+        }
+        if let Some(hwnd) = self.read_window.take() {
+            controller::destroy_window(hwnd);
+        }
+    }
+
+    /// 仅创建隐藏外层窗口与 WebView2（不等待签名页就绪），供 Cookie 读写与写签名使用。
+    ///
+    /// 外层 HWND 创建后立即隐藏，但 WebView2 `IsVisible=true` 且视口为 800x900：
+    /// 0x0 + `IsVisible=false` 会触发 Chromium 定时器/RAF 节流并让 `DTraitSDK` 等安全脚本迟迟不就绪。
     fn ensure_webview(&mut self) -> Result<(), WebPageError> {
         if self.host.is_some() {
             return Ok(());
         }
         controller::set_dpi_awareness();
-        let hwnd = controller::create_window("mydouyin-rs sign", 0, 0)
+        let hwnd = controller::create_window("mydouyin-rs sign", 800, 900)
             .map_err(|e| WebPageError::Unavailable(format!("创建签名页窗口失败：{e}")))?;
-        let host = match WebHost::create(hwnd, &self.user_data_dir, false) {
+        let host = match WebHost::create(hwnd, &self.user_data_dir, true) {
             Ok(host) => host,
             Err(e) => {
                 controller::destroy_window(hwnd);
@@ -477,64 +622,221 @@ impl HostState {
                 )));
             }
         };
+        controller::hide_window(hwnd);
         self.host = Some(host);
         self.window = Some(hwnd);
         self.ready = false;
         Ok(())
     }
 
-    /// 确保宿主已创建且签名页完整就绪（已就绪直接 Ok；否则重建/回退）。
-    fn ensure_ready(&mut self) -> Result<(), WebPageError> {
-        if let (Some(host), Some(hwnd)) = (self.host.as_ref(), self.window) {
-            if self.ready && check_ready(host, hwnd) {
-                return Ok(());
-            }
-            // 已在运行但不再就绪：销毁后重建（含 6s 回退）。
-            self.shutdown();
+    /// 当前宿主是否已停留在完整 douyin.com 页面文档（非 about:blank/跨源/轻量注入页）。
+    fn on_douyin_page(&self) -> bool {
+        let (Some(host), Some(hwnd)) = (self.host.as_ref(), self.window) else {
+            return false;
+        };
+        if controller::window_closed_handle(hwnd) {
+            return false;
         }
-        self.ensure_host()
+        host.execute_script("location.origin === 'https://www.douyin.com' && !window.__mdSignPage")
+            .map(|raw| parse_js_bool(&raw))
+            .unwrap_or(false)
     }
 
-    fn ensure_host(&mut self) -> Result<(), WebPageError> {
-        if self.host.is_some() && self.ready {
+    /// 写操作前置就绪：直接加载完整抖音页 `/user/self`（参考 Go `douyinHome`，线上抖音
+    /// 已退役独立 ucSecureConsumerSDK，写页不经过 robots.txt 静态 HTML 中转）。
+    /// 已就绪且仍在 douyin.com 完整页时直接复用，绝不因单次探测失败销毁宿主。
+    fn ensure_write_ready(&mut self, budget_deadline: Instant) -> Result<(), WebPageError> {
+        if self.ready && self.on_douyin_page() {
             return Ok(());
         }
-        self.shutdown();
+        self.ensure_webview()?;
+        if !self.on_douyin_page() {
+            // 每次进入未就绪分支只导航一次；后续轮询不重置导航，给足页面连续加载时间。
+            if let Some(host) = self.host.as_ref() {
+                host.navigate("https://www.douyin.com/user/self")
+                    .map_err(|e| WebPageError::Unavailable(format!("加载签名页失败：{e}")))?;
+            }
+        }
+        self.wait_sign_page_ready(budget_deadline)?;
+        self.ready = true;
+        Ok(())
+    }
+
+    /// Eval 前置：已有完整 douyin.com 页面文档时直接在该页执行（写 JS 自带 waitForSigningJS，
+    /// passport 续接 JS 需要在当前隐藏页原样重发）；无页面时才加载完整写页。
+    fn ensure_eval_page(&mut self, budget_deadline: Instant) -> Result<(), WebPageError> {
+        if self.on_douyin_page() {
+            return Ok(());
+        }
+        self.ensure_write_ready(budget_deadline)
+    }
+
+    /// 只读兜底页（page_get）与 Captcha 验证共用的完整抖音页（douyinHome `/user/self`）。
+    ///
+    /// 与参考实现一致使用 `/user/self`：不播放视频所以能到达 `readyState=complete`（首页 `/`
+    /// 的 `<video>` 长拉流会把 readyState 卡在 interactive）；同时必须是真实完整页文档，
+    /// 不能用 `document.write` 注入的 `__mdSignPage` 轻量页。验证通过后仅隐藏外层窗口保留本页，
+    /// 紧接着的 `page_get` 通过 `read_page_usable` 直接在同一文档上执行（对应 Go `KeepReplyPage`）。
+    fn ensure_read_page(&mut self, cmd_deadline: Instant) -> Result<(), WebPageError> {
+        if self.read_page_usable() {
+            return Ok(());
+        }
+        self.close_read_host();
         controller::set_dpi_awareness();
-        let hwnd = controller::create_window("mydouyin-rs sign", 0, 0)
-            .map_err(|e| WebPageError::Unavailable(format!("创建签名页窗口失败：{e}")))?;
-        let host = match WebHost::create(hwnd, &self.user_data_dir, false) {
+        let hwnd = controller::create_window("mydouyin-rs read", 800, 900)
+            .map_err(|e| WebPageError::Unavailable(format!("创建只读页窗口失败：{e}")))?;
+        // WebView2 自身保持 visible=true，避免 Chromium 后台定时器/网络节流；外层 HWND 隐藏即可。
+        let host = match WebHost::create(hwnd, &self.user_data_dir, true) {
             Ok(host) => host,
             Err(e) => {
                 controller::destroy_window(hwnd);
                 return Err(WebPageError::Unavailable(format!(
-                    "创建签名页 WebView2 失败：{e}"
+                    "创建只读页 WebView2 失败：{e}"
                 )));
             }
         };
-        self.host = Some(host);
-        self.window = Some(hwnd);
-        self.ready = false;
-        match self.wait_sign_page_ready() {
-            Ok(()) => {
-                self.ready = true;
-                Ok(())
+        self.read_host = Some(host);
+        self.read_window = Some(hwnd);
+        let ready_deadline = cmd_deadline.min(Instant::now() + Duration::from_secs(25));
+        let mut last_err = WebPageError::Unavailable("只读抖音页未就绪".to_string());
+        for attempt in 0..2u8 {
+            let Some(total_left) = remaining_until(ready_deadline, Instant::now()) else {
+                break;
+            };
+            if let Some(host) = self.read_host.as_ref() {
+                if let Err(e) = host.navigate("https://www.douyin.com/user/self") {
+                    last_err = WebPageError::Unavailable(format!("加载只读抖音页失败：{e}"));
+                    continue;
+                }
             }
-            Err(e) => {
-                self.shutdown();
-                Err(e)
+            let slice = if attempt == 0 {
+                total_left.min(Duration::from_secs(10))
+            } else {
+                total_left
+            };
+            match self.wait_read_page_ready(slice) {
+                Ok(()) => return Ok(()),
+                Err(WebPageError::Closed) => {
+                    self.close_read_host();
+                    return Err(WebPageError::Closed);
+                }
+                Err(e) => last_err = e,
             }
+        }
+        self.close_read_host();
+        Err(last_err)
+    }
+
+    fn read_page_usable(&self) -> bool {
+        const USABLE_JS: &str = "location.origin === 'https://www.douyin.com' && document.readyState !== 'loading' && typeof window.bdms === 'object' && !window.__mdSignPage";
+        let (Some(host), Some(hwnd)) = (self.read_host.as_ref(), self.read_window) else {
+            return false;
+        };
+        if controller::window_closed_handle(hwnd) {
+            return false;
+        }
+        host.execute_script(USABLE_JS)
+            .map(|raw| parse_js_bool(&raw))
+            .unwrap_or(false)
+    }
+
+    fn wait_read_page_ready(&self, budget: Duration) -> Result<(), WebPageError> {
+        // 与参考实现 fullPageCheckJS 一致：完整 douyinHome、bdms 对象、非 __mdSignPage、
+        // 非零视口；完整安全 SDK 迟迟未齐时按 Go `fullPageSDKWait`（4s）走 bdms-only 兜底。
+        const READ_READY_JS: &str = r#"(() => {
+            if (location.origin !== "https://www.douyin.com" || document.readyState === "loading") return "wait";
+            if (window.__mdSignPage || typeof window.bdms !== "object") return "wait";
+            if (innerWidth <= 0 || innerHeight <= 0) return "wait";
+            if ((typeof window.securitySDK === "object" && typeof window.DTraitSDK !== "undefined") || typeof window.ucSecureConsumerSDK === "object" || typeof window.DTraitSDK === "object") return "ready";
+            return "bdms-only";
+        })()"#;
+        let host = self
+            .read_host
+            .as_ref()
+            .ok_or_else(|| WebPageError::Unavailable("只读页宿主未创建".to_string()))?;
+        let hwnd = self
+            .read_window
+            .ok_or_else(|| WebPageError::Unavailable("只读页窗口未创建".to_string()))?;
+        let deadline = Instant::now() + budget;
+        let mut bdms_ready_since: Option<Instant> = None;
+        let mut last_diag = String::new();
+        loop {
+            let _ = controller::pump_messages();
+            if controller::window_closed_handle(hwnd) {
+                return Err(WebPageError::Closed);
+            }
+            if Instant::now() >= deadline {
+                if let Ok(d) = host.execute_script("JSON.stringify({o:location.origin,rs:document.readyState,b:typeof window.bdms,t:typeof window.DTraitSDK,w:innerWidth,h:innerHeight,md:!!window.__mdSignPage})") {
+                    if let Some(v) = parse_inner_json(&d) {
+                        last_diag = v.to_string();
+                    }
+                }
+                return Err(WebPageError::Unavailable(format!(
+                    "只读抖音页未就绪（{last_diag}）"
+                )));
+            }
+            if let Ok(raw) = host.execute_script(READ_READY_JS) {
+                let state = parse_js_string(&raw)
+                    .unwrap_or_else(|| raw.trim().trim_matches('"').to_string());
+                match state.as_str() {
+                    "ready" => return Ok(()),
+                    "bdms-only" => {
+                        let since = bdms_ready_since.get_or_insert_with(Instant::now);
+                        if since.elapsed() >= Duration::from_secs(4) {
+                            return Ok(());
+                        }
+                    }
+                    _ => bdms_ready_since = None,
+                }
+            }
+            thread::sleep(Duration::from_millis(150));
         }
     }
 
-    /// 导航到 douyin.com 源并注入签名页 HTML；若 6s 仍未就绪则回退到完整
-    /// `/user/self` 页面；总超时 10s。
-    ///
-    /// 实测（2027-01-01）：轻量 `READ_SIGN_PAGE_HTML` 只有 bdms、没有 DTraitSDK
-    /// （参考 Go `signpage.go` 亦说明写操作需完整 douyinHome）。因此当轮询发现当前是
-    /// 轻量签名页（`window.__mdSignPage`）且缺少 DTraitSDK 时提前回退完整页，把 10s
-    /// 预算留给完整页加载（最迟仍在 6s 回退）；就绪判定本身保持完整条件 + 500ms 稳定不变。
-    fn wait_sign_page_ready(&self) -> Result<(), WebPageError> {
+    fn read_eval(&self, js: &str, timeout: Duration) -> Result<String, WebPageError> {
+        let host = self.read_host.as_ref().ok_or(WebPageError::Closed)?;
+        let hwnd = self.read_window.ok_or(WebPageError::Closed)?;
+        eval_async(host, hwnd, js, timeout)
+    }
+
+    /// 在只读页上跑 Captcha 验证循环；验证通过后只隐藏窗口不销毁页面，
+    /// 供紧接着的重试 `page_get` 在同一页面继续执行（与参考实现 passVerification 一致）。
+    fn run_captcha_on_read_page(
+        &mut self,
+        probe_path_query: &str,
+        deadline: Instant,
+    ) -> Result<VerifyFlowResult, WebPageError> {
+        self.ensure_read_page(deadline)?;
+        let Some(hwnd) = self.read_window else {
+            return Err(WebPageError::Closed);
+        };
+        let res = match self.read_host.as_ref() {
+            Some(host) => {
+                controller::show_window(hwnd);
+                captcha_loop_on(host, hwnd, probe_path_query, deadline)
+            }
+            None => Err(WebPageError::Closed),
+        };
+        if controller::window_closed_handle(hwnd) {
+            self.close_read_host();
+        } else {
+            controller::hide_window(hwnd);
+        }
+        res
+    }
+
+    /// 纯轮询等待当前宿主文档满足完整签名就绪条件（`SIGN_PAGE_READY_JS` + 500ms 稳定），
+    /// 不在内部重复导航，避免重置页面加载与安全 SDK 初始化进度。就绪后做一次指针/静音预热
+    /// （对应 Go `pointerWarmJS` 与写脚本前的媒体暂停）。
+    fn wait_sign_page_ready(&self, budget_deadline: Instant) -> Result<(), WebPageError> {
+        const WARM_JS: &str = r#"(() => {
+            try {
+                document.querySelectorAll("video,audio").forEach(m => { m.muted = true; try { m.pause(); } catch (_) {} });
+                window.__mdPointerSeen = true;
+                document.dispatchEvent(new MouseEvent("mousemove", { clientX: Math.max(1, Math.round(innerWidth / 2)), clientY: Math.max(1, Math.round(innerHeight / 2)), bubbles: true }));
+            } catch (_) {}
+            return true;
+        })()"#;
         let host = self
             .host
             .as_ref()
@@ -542,60 +844,23 @@ impl HostState {
         let hwnd = self
             .window
             .ok_or_else(|| WebPageError::Unavailable("签名页窗口未创建".to_string()))?;
-        host.navigate("https://www.douyin.com/robots.txt")
-            .map_err(|e| WebPageError::Unavailable(format!("加载签名页失败：{e}")))?;
-
-        let start = Instant::now();
-        let deadline = start + READY_TIMEOUT;
-        let mut injected = false;
-        let mut fell_back = false;
-        let mut lightweight_polls = 0u32;
         loop {
             let _ = controller::pump_messages();
             if controller::window_closed_handle(hwnd) {
                 return Err(WebPageError::Closed);
             }
-            let now = Instant::now();
-            let elapsed = now.duration_since(start);
-            if now >= deadline {
+            if remaining_until(budget_deadline, Instant::now()).is_none() {
                 return Err(WebPageError::Unavailable("签名页未就绪".to_string()));
             }
-            if !injected {
-                if let Ok(raw) = host.execute_script(PAGE_STATE_JS) {
-                    if let Some(state) = parse_inner_json(&raw) {
-                        let href = state.get("href").and_then(|v| v.as_str()).unwrap_or("");
-                        let ready = state.get("ready").and_then(|v| v.as_str()).unwrap_or("");
-                        if href.starts_with("https://www.douyin.com") && ready == "complete" {
-                            if let Ok(html_json) = serde_json::to_string(READ_SIGN_PAGE_HTML) {
-                                let script = format!(
-                                    "document.open();document.write({html_json});document.close();"
-                                );
-                                if host.execute_script(&script).is_ok() {
-                                    injected = true;
-                                }
-                            }
-                        }
-                    }
-                }
-            } else if let Ok(raw) = host.execute_script(SIGN_PAGE_READY_JS) {
+            if let Ok(raw) = host.execute_script(SIGN_PAGE_READY_JS) {
                 if let Some(state) = parse_inner_json(&raw) {
                     if state.get("ready").and_then(|v| v.as_bool()) == Some(true) {
+                        let _ = host.execute_script(WARM_JS);
                         return Ok(());
-                    }
-                    if state.get("lightweight").and_then(|v| v.as_bool()) == Some(true) {
-                        lightweight_polls += 1;
-                    } else {
-                        lightweight_polls = 0;
                     }
                 }
             }
-            if !fell_back && (elapsed >= FALLBACK_AFTER || lightweight_polls >= 1) {
-                fell_back = true;
-                injected = true;
-                lightweight_polls = 0;
-                let _ = host.navigate("https://www.douyin.com/user/self");
-            }
-            thread::sleep(POLL_INTERVAL);
+            thread::sleep(Duration::from_millis(150));
         }
     }
 
@@ -609,10 +874,19 @@ impl HostState {
         &mut self,
         path_and_query: &str,
         timeout: Duration,
+        cmd_deadline: Instant,
     ) -> Result<Vec<u8>, WebPageError> {
-        self.ensure_ready()?;
+        self.ensure_read_page(cmd_deadline)?;
         let js = build_page_get_js(path_and_query)?;
-        let raw = self.eval(&js, timeout)?;
+        let left = remaining_until(cmd_deadline, Instant::now()).ok_or(WebPageError::Timeout)?;
+        let res = self.read_eval(&js, timeout.min(left));
+        if self
+            .read_window
+            .is_some_and(controller::window_closed_handle)
+        {
+            self.close_read_host();
+        }
+        let raw = res?;
         let reply: PageGetReply = serde_json::from_str(&raw)
             .map_err(|e| WebPageError::BadReply(format!("页面读取回复解析失败：{e}")))?;
         classify_page_reply(reply)
@@ -664,7 +938,7 @@ impl HostState {
 
     /// 可见验证流程（参考 Go PassportVerifyJS / runVerificationLoop）。
     fn run_verify_flow(
-        &self,
+        &mut self,
         mode: &VerifyFlowMode,
         timeout: Duration,
     ) -> Result<VerifyFlowResult, WebPageError> {
@@ -675,7 +949,7 @@ impl HostState {
                 run_passport_flow(&self.user_data_dir, decision, deadline)
             }
             VerifyFlowMode::Captcha { probe_path_query } => {
-                run_captcha_flow(&self.user_data_dir, probe_path_query, deadline)
+                self.run_captcha_on_read_page(probe_path_query, deadline)
             }
         }
     }
@@ -999,22 +1273,23 @@ fn run_passport_flow(
     res
 }
 
-/// Captcha 验证码兜底：在可见页轮询 `CaptchaStateJS`；页面没有验证码时探测被扣留读取
-/// （`verify_probe_passed`），只有返回真实非验证 JSON 才算通过。
-fn run_captcha_flow(
-    user_data_dir: &Path,
+/// Captcha 验证码兜底：在指定（已显示）的抖音页上轮询 `CaptchaStateJS`；页面没有验证码时
+/// 探测被扣留读取（`verify_probe_passed`），只有返回真实非验证 JSON 才算通过。
+/// 不负责开关窗口：窗口的显示与隐藏/销毁由调用方管理。
+fn captcha_loop_on(
+    host: &WebHost,
+    hwnd: HWND,
     probe_path_query: &str,
     deadline: Instant,
 ) -> Result<VerifyFlowResult, WebPageError> {
-    let vp = VisiblePage::open(user_data_dir, "mydouyin-rs 验证")?;
-    let res = (|| -> Result<VerifyFlowResult, WebPageError> {
-        vp.wait_laid_out(deadline)?;
+    wait_host_laid_out(host, hwnd, deadline)?;
+    {
         let probe_js = build_verify_probe_js(probe_path_query);
         let mut saw_captcha = false;
         let mut next_probe: Option<Instant> = None;
         loop {
             let _ = controller::pump_messages();
-            if controller::window_closed_handle(vp.hwnd) {
+            if controller::window_closed_handle(hwnd) {
                 return Err(WebPageError::Closed);
             }
             let now = Instant::now();
@@ -1023,8 +1298,8 @@ fn run_captcha_flow(
             }
             let remaining = deadline.saturating_duration_since(now);
             let state = match eval_async(
-                &vp.host,
-                vp.hwnd,
+                host,
+                hwnd,
                 CAPTCHA_STATE_JS,
                 remaining.min(Duration::from_secs(4)),
             ) {
@@ -1052,8 +1327,8 @@ fn run_captcha_flow(
                 }
                 saw_captcha = false;
                 let probe = eval_async(
-                    &vp.host,
-                    vp.hwnd,
+                    host,
+                    hwnd,
                     &probe_js,
                     remaining.min(Duration::from_secs(15)),
                 );
@@ -1082,7 +1357,7 @@ fn run_captcha_flow(
             let wake = Instant::now() + Duration::from_millis(500);
             while Instant::now() < wake {
                 let _ = controller::pump_messages();
-                if controller::window_closed_handle(vp.hwnd) {
+                if controller::window_closed_handle(hwnd) {
                     return Err(WebPageError::Closed);
                 }
                 if Instant::now() >= deadline {
@@ -1091,9 +1366,25 @@ fn run_captcha_flow(
                 thread::sleep(TICK);
             }
         }
-    })();
-    vp.close();
-    res
+    }
+}
+
+fn wait_host_laid_out(host: &WebHost, hwnd: HWND, deadline: Instant) -> Result<(), WebPageError> {
+    loop {
+        let _ = controller::pump_messages();
+        if controller::window_closed_handle(hwnd) {
+            return Err(WebPageError::Closed);
+        }
+        if Instant::now() >= deadline {
+            return Err(WebPageError::Timeout);
+        }
+        if let Ok(raw) = host.execute_script(VERIFY_LAYOUT_JS) {
+            if parse_js_bool(&raw) {
+                return Ok(());
+            }
+        }
+        thread::sleep(POLL_INTERVAL);
+    }
 }
 
 fn map_web_error(e: WebError, hwnd: Option<HWND>) -> WebPageError {
@@ -1103,19 +1394,6 @@ fn map_web_error(e: WebError, hwnd: Option<HWND>) -> WebPageError {
         }
     }
     WebPageError::Js(e.to_string())
-}
-
-fn check_ready(host: &WebHost, hwnd: HWND) -> bool {
-    let _ = controller::pump_messages();
-    if controller::window_closed_handle(hwnd) {
-        return false;
-    }
-    match host.execute_script(SIGN_PAGE_READY_JS) {
-        Ok(raw) => parse_inner_json(&raw)
-            .and_then(|state| state.get("ready").and_then(|v| v.as_bool()))
-            .unwrap_or(false),
-        Err(_) => false,
-    }
 }
 
 /// 把异步 IIFE 函数体包装为「启动 + 写 `window.__mdEval` 标记」脚本。
@@ -1216,11 +1494,13 @@ mod tests {
 
     #[test]
     fn sign_page_ready_js_checks_full_readiness_condition() {
-        assert!(SIGN_PAGE_READY_JS.contains("document.readyState === 'complete'"));
+        assert!(SIGN_PAGE_READY_JS.contains("document.readyState !== 'loading'"));
         assert!(SIGN_PAGE_READY_JS.contains("window.bdms"));
         assert!(SIGN_PAGE_READY_JS.contains("window.DTraitSDK"));
         assert!(SIGN_PAGE_READY_JS.contains("ucSecureConsumerSDK"));
         assert!(SIGN_PAGE_READY_JS.contains("st.state === 'ready'"));
+        assert!(SIGN_PAGE_READY_JS.contains("st.state === 'skipped'"));
+        assert!(SIGN_PAGE_READY_JS.contains("window.securitySDK"));
         assert!(SIGN_PAGE_READY_JS.contains("__mdSigningSince"));
         assert!(SIGN_PAGE_READY_JS.contains(">= 500"));
     }
@@ -1243,7 +1523,7 @@ mod tests {
         assert!(js.contains(
             "const url = \"https://www.douyin.com/aweme/v1/web/tab/feed/?device_platform=webapp&aid=6383\";"
         ));
-        assert!(js.contains("document.readyState !== \"complete\" || !window.bdms"));
+        assert!(js.contains("document.readyState === \"loading\" || !window.bdms"));
         assert!(js.contains("Date.now() - start >= 8000"));
         assert!(js.contains("captcha_container"));
         assert!(js.contains("verifyHeader"));
@@ -1255,25 +1535,72 @@ mod tests {
     }
 
     #[test]
+    fn expired_or_cancelled_envelope_is_skipped_except_close() {
+        let now = Instant::now();
+        let cancelled = AtomicBool::new(false);
+        let (tx_c, _rx_c) = mpsc::channel();
+        let (tx_p, _rx_p) = mpsc::channel();
+        let close = Cmd::Close { reply: tx_c };
+        let prepare = Cmd::Prepare { reply: tx_p };
+        // 未取消且未过期：执行
+        assert!(!should_skip_envelope(
+            &prepare,
+            now + Duration::from_secs(5),
+            &cancelled,
+            now
+        ));
+        // 已过期：跳过（写 Eval / Prepare 不再在调用方超时后补执行）
+        assert!(should_skip_envelope(&prepare, now, &cancelled, now));
+        assert!(should_skip_envelope(
+            &prepare,
+            now + Duration::from_secs(1),
+            &cancelled,
+            now + Duration::from_secs(2)
+        ));
+        // 已取消（调用方 recv_timeout 触发后）：跳过
+        cancelled.store(true, Ordering::SeqCst);
+        assert!(should_skip_envelope(
+            &prepare,
+            now + Duration::from_secs(60),
+            &cancelled,
+            now
+        ));
+        // Close 永不被跳过，保证宿主可关闭退出
+        assert!(!should_skip_envelope(&close, now, &cancelled, now));
+    }
+
+    #[test]
+    fn remaining_until_never_exceeds_deadline() {
+        let now = Instant::now();
+        assert_eq!(remaining_until(now, now), None);
+        assert_eq!(remaining_until(now - Duration::from_secs(1), now), None);
+        assert_eq!(
+            remaining_until(now + Duration::from_secs(3), now),
+            Some(Duration::from_secs(3))
+        );
+        assert!(ready_exec_budget() < host_ready_budget());
+    }
+
+    #[test]
     fn command_wait_budgets_are_bounded() {
-        // 宿主就绪预算必须覆盖 READY_TIMEOUT(10s) + WebView2 创建/窗口开销余量(20s)。
-        assert_eq!(host_ready_budget(), Duration::from_secs(30));
+        // 宿主就绪预算必须覆盖 READY_TIMEOUT(20s) + WebView2 创建/窗口开销余量(15s)。
+        assert_eq!(host_ready_budget(), Duration::from_secs(35));
         assert!(host_ready_budget() > READY_TIMEOUT);
         // eval：命令内先 ensure_ready()（最长 host_ready_budget）再 eval(timeout)，
         // 等待上限必须 >= timeout + host_ready_budget，否则调用方先超时、重试重复写。
-        assert_eq!(eval_wait(Duration::from_secs(30)), Duration::from_secs(60));
-        assert_eq!(eval_wait(Duration::from_secs(60)), Duration::from_secs(90));
+        assert_eq!(eval_wait(Duration::from_secs(30)), Duration::from_secs(65));
+        assert_eq!(eval_wait(Duration::from_secs(60)), Duration::from_secs(95));
         assert_eq!(
             eval_wait(Duration::from_secs(30)),
             Duration::from_secs(30) + host_ready_budget()
         );
         // Cookie 读写命令需按需创建 WebView2，等待上限 >= 20s。
-        assert_eq!(cookie_wait(), Duration::from_secs(30));
+        assert_eq!(cookie_wait(), Duration::from_secs(35));
         assert!(cookie_wait() >= Duration::from_secs(20));
-        assert_eq!(prepare_wait(), Duration::from_secs(30));
+        assert_eq!(prepare_wait(), Duration::from_secs(35));
         // page_get 的等待上限包含读取超时与宿主就绪预算，仍然远小于验证窗口 180s。
         let pg = page_get_wait(Duration::from_secs(20));
-        assert_eq!(pg, Duration::from_secs(50));
+        assert_eq!(pg, Duration::from_secs(55));
         assert!(pg >= Duration::from_secs(20) + host_ready_budget());
         assert!(pg < Duration::from_secs(60));
         // open_verify 按 180s 截断 + 关闭清理预算（>=10s），覆盖超时后的窗口销毁。

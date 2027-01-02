@@ -215,7 +215,7 @@ if (el) return getComputedStyle(el).visibility === "hidden" ? "hidden" : "shown"
 return [...document.querySelectorAll("#uc-second-verify *, .second-verify-mask, [class*='second_verify_mask'], [class*='face_auth_mask'], .vc-second-valid-container, .vc-second-valid-mask")].some(vis) ? "shown" : "none";"##;
 
 /// 等待页面可见布局完成且由新导航的文档接管（`__mdNavMark` 已随导航清除）。
-pub const VERIFY_LAYOUT_JS: &str = r#"(typeof window.__mdNavMark === "undefined" && window.innerWidth > 0 && window.innerHeight > 0 && document.readyState === "complete")"#;
+pub const VERIFY_LAYOUT_JS: &str = r#"(typeof window.__mdNavMark === "undefined" && window.innerWidth > 0 && window.innerHeight > 0 && document.readyState !== "loading")"#;
 
 /// 探测被扣留读取的页面内 JS（参考 Go `passVerification.probeJS`）。
 /// 占位符 `__URL__` 由 Rust 侧替换为 JSON 字符串字面量。
@@ -245,7 +245,7 @@ try {{ parsed = JSON.parse(decision); }} catch (e) {{}}
 if (!parsed || typeof parsed !== "object" || (!parsed.url && parsed.verify_from !== "verify_center")) {{
   return {{ state: "unavailable", message: "missing verify url in passport decision" }};
 }}
-while (!(innerWidth > 0 && innerHeight > 0) || document.readyState !== "complete") {{
+while (!(innerWidth > 0 && innerHeight > 0) || document.readyState === "loading") {{
   await new Promise(r => setTimeout(r, 100));
 }}
 let wpReq = null;
@@ -420,8 +420,12 @@ pub const WAIT_FOR_SIGNING_JS: &str = r#"
 const signingReady = await (async () => {
   for (const start = Date.now(); ;) {
     const sdk = window.ucSecureConsumerSDK;
-    const status = sdk && typeof sdk.getStatus === "function" && sdk.getStatus();
-    if (document.readyState === "complete" && window.bdms && window.DTraitSDK && (!status || status.state === "ready")) {
+    const status = sdk && typeof sdk.getStatus === "function" ? sdk.getStatus() : null;
+    const st = status && typeof status.state === "string" ? status.state : "";
+    // 现代抖音由 securitySDK 接管时 ucSecureConsumerSDK 状态固定为 "skipped"（实测 2027-01-02）；
+    // DOM 到 interactive 即脚本已执行（部分子资源会让 readyState 长期停在 interactive）。
+    const ucOk = !status || st === "ready" || (st === "skipped" && typeof window.securitySDK === "object");
+    if (document.readyState !== "loading" && window.bdms && window.DTraitSDK && ucOk) {
       if (!window.__mdSigningSince) window.__mdSigningSince = Date.now();
       if (window.__mdSignReady || Date.now() - window.__mdSigningSince >= 500) return true;
     }
@@ -575,7 +579,9 @@ mod tests {
         assert!(js.contains("x-tt-verify-passport-decision"));
         assert!(js.contains("notReady"));
         assert!(js.contains("signingReady"));
-        assert!(js.contains(r#"document.readyState === "complete""#));
+        assert!(js.contains(r#"document.readyState !== "loading""#));
+        assert!(js.contains("skipped"));
+        assert!(js.contains("window.securitySDK"));
         assert!(js.contains("window.bdms"));
         assert!(js.contains("window.DTraitSDK"));
         assert!(js.contains("Date.now() - window.__mdSigningSince >= 500"));
@@ -624,7 +630,7 @@ mod tests {
             "passport verify overlay did not show",
             "account_flow",
             "innerWidth > 0 && innerHeight > 0",
-            "document.readyState !== \"complete\"",
+            "document.readyState === \"loading\"",
             "verifyType: \"second_verify\"",
         ] {
             assert!(pjs.contains(want), "passport js missing {want}");

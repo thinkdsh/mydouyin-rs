@@ -47,8 +47,8 @@ fn fade_alpha(age_ms: i64, window_ms: i64) -> f32 {
 /// 计算当前应显示的弹幕及其位置（纯布局，可离线单测）：
 /// - 仅取 `position_ms - window_ms < at_ms <= position_ms` 的条目（存活 `window_ms`）；
 /// - **稳定轨道规则（与 `position_ms` 无关）**：轨道按全部 `items`（按 `(at_ms, 原下标)`
-///   升序，即缓存顺序）一次性贪心分配——优先选择最靠前的空闲轨道，全部占用时选择最早
-///   空闲的轨道；同轨道再次占用需间隔 `window_ms / 4`；随后再按当前进度过滤存活项，
+///   升序，即缓存顺序）一次性贪心分配——优先选择最靠前的空闲轨道，同轨道再次占用需间隔
+///   `window_ms / 4`；全轨道占用时**跳过该条**（不叠画），随后再按当前进度过滤存活项，
 ///   因此单条弹幕的 `lane` 在整段存活期内恒定（不会因更早的弹幕过期/新弹幕进入而跳轨）；
 /// - 进入时间比例 `t = (position_ms - at_ms) / window_ms`（0→1 从右向左），
 ///   `x = 1.0 - t`（全整数千分比计算后转 f32）；
@@ -86,12 +86,8 @@ pub fn place_danmaku(
             }
         }
         if !found {
-            lane = lane_free
-                .iter()
-                .enumerate()
-                .min_by_key(|(l, &free)| (free, *l))
-                .map(|(l, _)| l)
-                .unwrap_or(0);
+            // 所有轨道在防重叠间隔内都已占用：跳过这条，宁可少画也不叠字。
+            continue;
         }
         lane_free[lane] = at_ms.saturating_add(gap_ms);
 
@@ -128,13 +124,15 @@ pub fn draw_danmaku(
     if opacity <= 0.0 {
         return;
     }
+    let font_size = (rect.height() * 0.035).clamp(16.0, 32.0);
+    let row_h = font_size * 1.5;
+    let top = rect.top() + (TOP_INSET.min(rect.height() * 0.25));
+    // 按视频高度动态增加可用轨道（3–8 条），避免密集弹幕只挤在 3 条轨道里。
+    let lanes = lanes.max(((rect.height() * 0.42 / row_h).floor() as usize).clamp(3, 8));
     let sprites = place_danmaku(items, position_ms, window_ms, lanes);
     if sprites.is_empty() {
         return;
     }
-    let font_size = (rect.height() * 0.035).clamp(16.0, 32.0);
-    let row_h = font_size * 1.5;
-    let top = rect.top() + (TOP_INSET.min(rect.height() * 0.25));
     let font = egui::FontId::proportional(font_size);
     for (idx, sprite) in sprites {
         let text = &items[idx].text;
@@ -390,17 +388,17 @@ mod tests {
 
     #[test]
     fn place_lanes_avoid_simultaneous_same_lane_and_are_deterministic() {
-        // items 乱序：at_ms=0（lane0），at_ms=100（lane1），at_ms=200（两轨都忙 → 最早空闲 lane0）。
+        // items 乱序：at_ms=0（lane0），at_ms=100（lane1），at_ms=200 两轨都忙 → 跳过不叠画。
         let items = vec![dm(200, "c"), dm(0, "a"), dm(100, "b")];
         let placed = place_danmaku(&items, 300, 6_000, 2);
-        // 输出按 (at_ms, 原下标) 升序：原下标 1(at0), 2(at100), 0(at200)。
+        // 输出按 (at_ms, 原下标) 升序：原下标 1(at0), 2(at100)；idx0(at200) 被跳过。
         assert_eq!(
             placed.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
-            vec![1, 2, 0]
+            vec![1, 2]
         );
         assert_eq!(
             placed.iter().map(|(_, s)| s.lane).collect::<Vec<_>>(),
-            vec![0, 1, 0]
+            vec![0, 1]
         );
         // 同一 at_ms 的不同弹幕优先分配到不同轨道。
         let same_time = vec![dm(0, "a"), dm(0, "b"), dm(0, "c")];
@@ -416,13 +414,20 @@ mod tests {
             placed.iter().map(|(_, s)| s.lane).collect::<Vec<_>>(),
             vec![0, 0]
         );
-        // 间隔不足且只有一条轨道：仍复用该轨道（不丢弹幕）。
+        // 间隔不足且只有一条轨道：后一条跳过，不叠字。
         let crowded = vec![dm(0, "a"), dm(100, "b")];
         let placed = place_danmaku(&crowded, 200, 6_000, 1);
-        assert_eq!(placed.len(), 2);
-        assert!(placed.iter().all(|(_, s)| s.lane == 0));
-        // lane 下标始终在范围内。
-        assert!(placed.iter().all(|(_, s)| s.lane < 1));
+        assert_eq!(placed.len(), 1);
+        assert_eq!(placed[0].0, 0);
+        assert_eq!(placed[0].1.lane, 0);
+        // 同一时刻大量弹幕：轨道占满后多余条目全部跳过（输出数量 ≤ lanes 且无同轨冲突）。
+        let dense: Vec<_> = (0..20).map(|i| dm(0, &format!("d{i}"))).collect();
+        let placed = place_danmaku(&dense, 100, 6_000, 3);
+        assert_eq!(placed.len(), 3);
+        assert_eq!(
+            placed.iter().map(|(_, s)| s.lane).collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
     }
 
     #[test]
@@ -455,16 +460,13 @@ mod tests {
         assert_eq!(placed[0].0, 1);
         assert_eq!(placed[0].1.lane, 1);
 
-        // 三条两轨（0,100,200 → lane 0,1,0）：跨过过期边界后剩余项的轨道与之前一致。
+        // 三条两轨（0,100,200）：第三条无空闲轨道被跳过；跨过过期边界后前两条轨道不变。
         let three = vec![dm(0, "a"), dm(100, "b"), dm(200, "c")];
         assert_eq!(
             lanes_of(&place_danmaku(&three, 300, 6_000, 2)),
-            vec![(0, 0), (1, 1), (2, 0)]
+            vec![(0, 0), (1, 1)]
         );
-        assert_eq!(
-            lanes_of(&place_danmaku(&three, 6_100, 6_000, 2)),
-            vec![(2, 0)]
-        );
+        assert_eq!(lanes_of(&place_danmaku(&three, 6_100, 6_000, 2)), vec![]);
         // 同一时刻、位置推进不影响轨道：在任意位置，同一 item 的 lane 只由全局缓存决定。
         let mut prev: Option<Vec<(usize, usize)>> = None;
         for pos in [200, 500, 1_500, 3_000, 5_999, 6_000, 6_100, 6_299] {

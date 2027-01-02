@@ -631,8 +631,10 @@ where
 ///
 /// - `on_page=true`（页内读取窗口内）：直接走 `page_get`；`Verify` 时打开可见验证窗口，
 ///   完成后延长窗口并重试一次；
-/// - `on_page=false`：先走直接 HTTP；遇到 `Verify/Empty/NotJson/Status 403` 打开可见验证
-///   窗口，完成后重试一次 `page_get`；其它错误直接返回；
+/// - `on_page=false`：先走直接 HTTP；遇到 `Verify/Empty/NotJson/Status 403` 先尝试
+///   隐藏签名页 `page_get` 一次（楼中楼等接口直连缺 ticket guard 常返回空/非 JSON，页面
+///   签名即可成功）；只有页面也返回 `Verify` 时才打开可见验证窗口，完成后重试一次
+///   `page_get`；其它错误直接返回；
 /// - 成功后调用 `sync_cookies` 同步页面续期 Cookie（后台线程执行，不在 core 线程）。
 #[allow(clippy::too_many_arguments)]
 pub fn execute_read<C, D, G, H, V, S>(
@@ -691,15 +693,29 @@ where
             }
         }
         Ok(_) => cancelled_read(),
-        Err(err) if read_needs_verify(&err) => verify_and_retry_read(
-            path,
-            query,
-            &mut cancelled,
-            &mut page_get,
-            &mut on_verify_required,
-            &mut open_verify,
-            &mut sync_cookies,
-        ),
+        Err(err) if read_needs_verify(&err) => match page_get(path, query) {
+            Ok(bytes) if !cancelled() => {
+                sync_cookies();
+                ReadExecution {
+                    result: Ok(bytes),
+                    verified: true,
+                }
+            }
+            Ok(_) => cancelled_read(),
+            Err(WebPageError::Verify) => verify_and_retry_read(
+                path,
+                query,
+                &mut cancelled,
+                &mut page_get,
+                &mut on_verify_required,
+                &mut open_verify,
+                &mut sync_cookies,
+            ),
+            Err(e) => ReadExecution {
+                result: Err(e.to_string()),
+                verified: false,
+            },
+        },
         Err(err) => ReadExecution {
             result: Err(err.to_string()),
             verified: false,
@@ -1840,7 +1856,7 @@ mod tests {
     }
 
     #[test]
-    fn read_direct_verify_opens_window_then_retries_page_get_once() {
+    fn read_direct_verify_tries_hidden_page_before_visible_window() {
         for err in [
             ApiError::Verify { path: "/x".into() },
             ApiError::Empty { path: "/x".into() },
@@ -1859,23 +1875,42 @@ mod tests {
             assert_eq!(exec.result.unwrap(), b"{\"ok\":2}");
             assert!(
                 exec.verified,
-                "direct verify error must complete verification"
+                "hidden page read success extends page window"
             );
             assert_eq!(m.direct_calls.get(), 1);
-            assert_eq!(m.verify_required.get(), 1);
-            assert_eq!(m.open_calls.get(), 1);
-            assert_eq!(
-                m.open_probes.borrow().as_slice(),
-                &["/aweme/v1/web/comment/list/?device_platform=webapp&aid=6383&channel=channel_pc_web&aweme_id=1".to_string()],
-                "captcha flow must probe the exact blocked read path+query"
-            );
             assert_eq!(m.page_get_calls.get(), 1);
             assert_eq!(
-                m.sync_calls.get(),
-                2,
-                "sync after verify close and on success"
+                m.verify_required.get(),
+                0,
+                "no visible verify for page-fixable read"
             );
+            assert_eq!(m.open_calls.get(), 0);
+            assert_eq!(m.sync_calls.get(), 1);
         }
+    }
+
+    #[test]
+    fn read_direct_verify_then_page_verify_opens_window_and_retries_once() {
+        let m = ReadMocks::new();
+        m.direct
+            .borrow_mut()
+            .push_back(Err(ApiError::Verify { path: "/x".into() }));
+        m.page_get.borrow_mut().push_back(Err(WebPageError::Verify));
+        m.page_get
+            .borrow_mut()
+            .push_back(Ok(b"{\"ok\":2}".to_vec()));
+        let exec = m.run("/aweme/v1/web/comment/list/", "aweme_id=1", false);
+        assert_eq!(exec.result.unwrap(), b"{\"ok\":2}");
+        assert!(exec.verified);
+        assert_eq!(m.direct_calls.get(), 1);
+        assert_eq!(m.page_get_calls.get(), 2, "fallback + retry after verify");
+        assert_eq!(m.verify_required.get(), 1);
+        assert_eq!(m.open_calls.get(), 1);
+        assert_eq!(
+            m.open_probes.borrow().as_slice(),
+            &["/aweme/v1/web/comment/list/?device_platform=webapp&aid=6383&channel=channel_pc_web&aweme_id=1".to_string()]
+        );
+        assert_eq!(m.sync_calls.get(), 2, "verify close + success");
     }
 
     #[test]
@@ -1927,7 +1962,11 @@ mod tests {
         assert!(exec.verified);
         assert_eq!(m.verify_required.get(), 1);
         assert_eq!(m.open_calls.get(), 1);
-        assert_eq!(m.page_get_calls.get(), 1, "retry once, no cascade");
+        assert_eq!(
+            m.page_get_calls.get(),
+            2,
+            "hidden page fallback + one retry after verify, no cascade"
+        );
         assert_eq!(m.sync_calls.get(), 1, "verify close still syncs cookies");
     }
 
@@ -1944,7 +1983,11 @@ mod tests {
         assert_eq!(exec.result.unwrap_err(), MSG_VERIFY_INCOMPLETE);
         assert!(!exec.verified);
         assert_eq!(m.open_calls.get(), 1);
-        assert_eq!(m.page_get_calls.get(), 0);
+        assert_eq!(
+            m.page_get_calls.get(),
+            1,
+            "hidden page fallback before verify"
+        );
         assert_eq!(m.sync_calls.get(), 0);
     }
 
@@ -1959,7 +2002,7 @@ mod tests {
             false,
             || cancel.get(),
             || Err(ApiError::Verify { path: "/x".into() }),
-            |_, _| Ok(b"unused".to_vec()),
+            |_, _| Err(WebPageError::Verify),
             || Err("账号已切换，操作已取消".to_string()),
             |_| {
                 opened.set(opened.get() + 1);
